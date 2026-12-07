@@ -1,6 +1,9 @@
 package mlow
 
-import "math"
+import (
+	"math"
+	"sync"
+)
 
 const (
 	SmplLPCOrder  = 16
@@ -145,6 +148,18 @@ func buildDctTables() dctTables {
 	return t
 }
 
+var (
+	dctTablesOnce sync.Once
+	dctTablesVal  dctTables
+)
+
+// lpcDctTables returns buildDctTables' result, built once. The tables depend on
+// constants only, so every frame used the same values.
+func lpcDctTables() *dctTables {
+	dctTablesOnce.Do(func() { dctTablesVal = buildDctTables() })
+	return &dctTablesVal
+}
+
 // bruteDct derives the autocorrelation R[0..order] from the power spectrum via the
 // precomputed cosine sums. All accumulation in f64.
 func bruteDct(t *dctTables, f2 []float64, order int, r []float64) {
@@ -271,9 +286,9 @@ func smplLPCAnalyzeWithF2(windowed *[SmplLPCBufLen]float32) ([SmplLPCOrder + 1]f
 		f2d[i] = float64(f2[i])
 	}
 
-	tables := buildDctTables()
+	tables := lpcDctTables()
 	var r [SmplLPCOrder + 1]float64
-	bruteDct(&tables, f2d, SmplLPCOrder, r[:])
+	bruteDct(tables, f2d, SmplLPCOrder, r[:])
 
 	var rc [SmplLPCOrder]float32
 	ac2rcDbl(r[:], SmplLPCOrder, smplLPCReg, rc[:])
