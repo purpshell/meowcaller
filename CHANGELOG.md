@@ -34,6 +34,17 @@ All notable changes to meowcaller, tracked per module. Format loosely follows
   the lost update on the previous source, and the full race suite passes.
   Live provider ordering remains unverified.
 
+### mlow/encoder — `implemented` (output unchanged)
+
+- The FFT twiddles and the LPC DCT cosine tables are built once and reused
+  instead of recomputed on every frame. Each cached value comes from the same
+  float32 expression as before, so the encoder output is bit-identical
+  (checked against the uncached FFT and a fresh table build, and by hashing
+  200 encoded frames before and after on arm64 and amd64). Encode time per
+  60 ms frame: 2.06 ms to 1.44 ms on arm64, 3.25 ms to 1.53 ms on amd64.
+  Carries over the idea of #19 (@Herrie82), whose float64 twiddles changed
+  the output.
+
 ### relay/transport — `implemented`
 
 - `WithMediaPacketConn` (client) and `relay.WithPacketConn` let the caller

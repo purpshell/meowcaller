@@ -1,6 +1,9 @@
 package mlow
 
-import "math"
+import (
+	"math"
+	"sync"
+)
 
 // cpx is a single-precision complex value.
 //
@@ -46,13 +49,12 @@ func fftRec(x []cpx, stride, n int, sign float32, out []cpx) {
 	}
 	p := smallestFactor(n)
 	if p == n {
+		w := twiddles(n, n, sign)
 		for k := 0; k < n; k++ {
 			var acc cpx
-			angK := sign * 2.0 * smplPI * float32(k) / float32(n)
+			row := w[k*n : (k+1)*n]
 			for j := 0; j < n; j++ {
-				ang := angK * float32(j)
-				w := cpx{re: float32(math.Cos(float64(ang))), im: float32(math.Sin(float64(ang)))}
-				acc = acc.add(x[j*stride].mul(w))
+				acc = acc.add(x[j*stride].mul(row[j]))
 			}
 			out[k] = acc
 		}
@@ -63,16 +65,52 @@ func fftRec(x []cpx, stride, n int, sign float32, out []cpx) {
 	for q := 0; q < p; q++ {
 		fftRec(x[q*stride:], stride*p, m, sign, sub[q*m:(q+1)*m])
 	}
+	w := twiddles(n, p, sign)
 	for k := 0; k < n; k++ {
 		kmod := k % m
 		var acc cpx
+		row := w[k*p : (k+1)*p]
 		for q := 0; q < p; q++ {
-			ang := sign * 2.0 * smplPI * float32(k) * float32(q) / float32(n)
-			tw := cpx{re: float32(math.Cos(float64(ang))), im: float32(math.Sin(float64(ang)))}
-			acc = acc.add(sub[q*m+kmod].mul(tw))
+			acc = acc.add(sub[q*m+kmod].mul(row[q]))
 		}
 		out[k] = acc
 	}
+}
+
+// twiddleKey identifies one fftRec twiddle table.
+type twiddleKey struct {
+	n, cols int
+	sign    float32
+}
+
+var twiddleCache sync.Map // twiddleKey -> []cpx
+
+// twiddles returns the n x cols table of the twiddles fftRec uses at length n:
+// cols == n for the prime-length DFT, cols == p for a radix-p combine. Each
+// entry is computed with exactly the float32 expression fftRec used inline, so
+// the cached values are bit-identical to the uncached ones.
+func twiddles(n, cols int, sign float32) []cpx {
+	key := twiddleKey{n: n, cols: cols, sign: sign}
+	if v, ok := twiddleCache.Load(key); ok {
+		return v.([]cpx)
+	}
+	t := make([]cpx, n*cols)
+	for k := 0; k < n; k++ {
+		if cols == n {
+			angK := sign * 2.0 * smplPI * float32(k) / float32(n)
+			for j := 0; j < n; j++ {
+				ang := angK * float32(j)
+				t[k*cols+j] = cpx{re: float32(math.Cos(float64(ang))), im: float32(math.Sin(float64(ang)))}
+			}
+			continue
+		}
+		for q := 0; q < cols; q++ {
+			ang := sign * 2.0 * smplPI * float32(k) * float32(q) / float32(n)
+			t[k*cols+q] = cpx{re: float32(math.Cos(float64(ang))), im: float32(math.Sin(float64(ang)))}
+		}
+	}
+	v, _ := twiddleCache.LoadOrStore(key, t)
+	return v.([]cpx)
 }
 
 // cfft computes the complex FFT of a mixed-radix length into out. sign=-1 forward,
