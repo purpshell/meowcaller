@@ -7,6 +7,14 @@ All notable changes to meowcaller, tracked per module. Format loosely follows
 
 ## [Unreleased]
 
+### call-link/waiting-room — `implemented`
+
+- A pending call-link join sends its waiting-room heartbeat every 10 s, WA
+  Web's `heartbeat_interval_s` default, instead of every 15 s. Three heartbeats
+  in a row that cannot be sent end the join with reason
+  `waiting_room_heartbeat_failed`; before, failures were logged at debug and
+  the call waited forever.
+
 ### media/group-runtime — `KAT-verified`
 
 - Hardened live group-call teardown by closing and detaching audio endpoints,
