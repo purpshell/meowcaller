@@ -3,19 +3,22 @@ package meowcaller
 import (
 	"net"
 
+	"github.com/polymorfa/hypermeow/types"
 	"github.com/purpshell/meowcaller/diag"
 	"github.com/rs/zerolog"
 )
 
-// Option configures optional aspects of the call/media types: the diagnostic
-// logger, the diagnostics recorder and the media socket. The zero configuration
-// logs nothing and binds host UDP sockets.
+// Option configures optional aspects of the client: the diagnostic logger,
+// the diagnostics recorder, the media socket and the inbound offer gate. The
+// zero configuration logs nothing, binds host UDP sockets and engages every
+// offer.
 type Option func(*config)
 
 type config struct {
 	log  zerolog.Logger
 	diag *diag.Recorder
 
+	offerGate       func(IncomingOffer) bool
 	mediaPacketConn func(relayAddr *net.UDPAddr) (net.PacketConn, error)
 }
 
@@ -50,4 +53,27 @@ func WithDiagnostics(rec *diag.Recorder) Option {
 // when its media stops.
 func WithMediaPacketConn(fn func(relayAddr *net.UDPAddr) (net.PacketConn, error)) Option {
 	return func(c *config) { c.mediaPacketConn = fn }
+}
+
+// IncomingOffer is what an offer gate is told about an inbound call before the
+// library engages with it.
+type IncomingOffer struct {
+	CallID string
+	// From is the stanza's sender; Creator is the call-creator, the same user on
+	// a 1:1 call.
+	From    types.JID
+	Creator types.JID
+	// Group reports a group call or call-link invite.
+	Group bool
+	// Video reports that the offer advertises video.
+	Video bool
+}
+
+// WithOfferGate makes the library ask before it engages with an inbound offer.
+// When fn returns false nothing is decrypted, no <preaccept> is sent, no media
+// starts and OnIncomingCall does not fire: the device stays as passive as a
+// plain whatsmeow client. Without a gate every offer is engaged. fn runs on
+// whatsmeow's event dispatch, so keep it short.
+func WithOfferGate(fn func(IncomingOffer) bool) Option {
+	return func(c *config) { c.offerGate = fn }
 }
