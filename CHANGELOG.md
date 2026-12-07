@@ -7,6 +7,14 @@ All notable changes to meowcaller, tracked per module. Format loosely follows
 
 ## [Unreleased]
 
+### engine/group-video — `implemented`
+
+- `StartVideo` in a group video call now turns the camera on directly: the
+  sender opens ungated and `<video state=1 dec=H264>` goes to the call. It used
+  to run the 1:1 upgrade handshake (`state=11`), which no group participant
+  answers, so outbound video stayed gated for the rest of the call. An audio
+  group call refuses `StartVideo`. Ported from whatsapp-rust #2221.
+
 ### media/group-runtime — `KAT-verified`
 
 - Hardened live group-call teardown by closing and detaching audio endpoints,
