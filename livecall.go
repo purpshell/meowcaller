@@ -29,6 +29,9 @@ type Call struct {
 	onMuteState               func(muted bool)
 	localMuted                bool
 	muteAnnounced             bool
+	// muteSendMu orders this side's mute_v2 sends, so the initial announcement
+	// cannot overtake a later SetMuted on the wire.
+	muteSendMu                sync.Mutex
 	videoSink                 VideoSink
 	onVideoState              func(VideoState)
 	onVideoKeyframeRequest    func()
@@ -751,6 +754,8 @@ func (c *Call) OnMuteState(fn func(muted bool)) {
 // silence instead of the Player's audio, and the new state is announced to the
 // peer with a mute_v2 stanza.
 func (c *Call) SetMuted(muted bool) error {
+	c.muteSendMu.Lock()
+	defer c.muteSendMu.Unlock()
 	c.mu.Lock()
 	c.localMuted = muted
 	c.mu.Unlock()

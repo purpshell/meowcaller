@@ -4,12 +4,14 @@ import (
 	"context"
 	"errors"
 	"strconv"
+	"sync"
 	"testing"
+	"time"
 
-	"github.com/purpshell/meowcaller/signaling"
 	waBinary "github.com/polymorfa/hypermeow/binary"
 	"github.com/polymorfa/hypermeow/types"
 	"github.com/polymorfa/hypermeow/types/events"
+	"github.com/purpshell/meowcaller/signaling"
 )
 
 type lifecycleAudioSource struct {
@@ -641,4 +643,51 @@ func TestIncomingCallDoesNotAnnounceInitialMuteState(t *testing.T) {
 		return nil
 	}
 	eng.announceInitialMuteState(call.ID(), call)
+}
+
+// TestSetMutedDuringInitialAnnouncementLandsLast mutes while the initial
+// mute_v2 is still being sent. The peer must see the muted state last, so the
+// unmuted initial announcement cannot overtake it.
+func TestSetMutedDuringInitialAnnouncementLandsLast(t *testing.T) {
+	eng, call := testEngineWithOutgoingCall()
+	m := eng.calls[call.ID()]
+	m.peerPreaccepted, m.mediaFlowing = true, true
+	var mu sync.Mutex
+	var calls int
+	var states []string
+	sending := make(chan struct{})
+	release := make(chan struct{})
+	eng.sendCallNode = func(_ context.Context, node waBinary.Node) error {
+		mu.Lock()
+		calls++
+		firstCall := calls == 1
+		mu.Unlock()
+		if firstCall {
+			close(sending)
+			<-release
+		}
+		mu.Lock()
+		states = append(states, node.GetChildren()[0].AttrGetter().String("mute-state"))
+		mu.Unlock()
+		return nil
+	}
+	announced := make(chan struct{})
+	go func() {
+		eng.announceInitialMuteState(call.ID(), call)
+		close(announced)
+	}()
+	<-sending
+	muted := make(chan error, 1)
+	go func() { muted <- call.SetMuted(true) }()
+	time.Sleep(50 * time.Millisecond)
+	close(release)
+	<-announced
+	if err := <-muted; err != nil {
+		t.Fatalf("SetMuted: %v", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(states) != 2 || states[1] != "1" {
+		t.Fatalf("mute states on the wire = %v, want the muted state last", states)
+	}
 }

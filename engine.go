@@ -797,6 +797,8 @@ func (e *engine) announceInitialMuteState(callID string, call *Call) {
 	if !ready {
 		return
 	}
+	call.muteSendMu.Lock()
+	defer call.muteSendMu.Unlock()
 	muted, first := call.claimInitialMuteAnnouncement()
 	if !first {
 		return
