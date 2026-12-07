@@ -160,7 +160,8 @@ type peer struct {
 }
 
 // pairPeer creates a fresh linked device, pairs it through Barback's mock phone and
-// connects it. configure runs on the meowcaller client before the socket connects.
+// connects it. opts are passed to the meowcaller client, which is created before
+// the socket connects.
 func (s *barbackServer) pairPeer(t *testing.T, name string, opts ...meowcaller.Option) *peer {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
@@ -222,9 +223,7 @@ func (s *barbackServer) pairPeer(t *testing.T, name string, opts ...meowcaller.O
 			}
 		case "success":
 		default:
-			if item.Event != "success" {
-				t.Fatalf("%s: pairing event %q: %v", name, item.Event, item.Error)
-			}
+			t.Fatalf("%s: pairing event %q: %v", name, item.Event, item.Error)
 		}
 	}
 	select {
