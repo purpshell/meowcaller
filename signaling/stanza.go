@@ -333,14 +333,15 @@ func BuildMuteV2(callID string, to, callCreator types.JID, muteState string, log
 	return callWrap(to, nil, action)
 }
 
-// BuildReject builds <reject call-id call-creator>.
+// BuildReject builds <reject call-id call-creator count="0">.
 func BuildReject(callID string, to, callCreator types.JID, log ...zerolog.Logger) waBinary.Node {
 	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/41095d4e6ba4610e054e9ede3af1d5e88a83faee/wacore/src/voip/stanza.rs#L306-L316
+	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/694e8185d12493f7f3d5f09082e647da8b0f91ec/wacore/src/stanza/call.rs#L1325-L1337
 	lg := pickLog(log)
 	lg.Debug().
 		Str("call_id", callID).
 		Msg("building reject stanza")
-	action := waBinary.Node{Tag: "reject", Attrs: waBinary.Attrs{"call-id": callID, "call-creator": callCreator}}
+	action := waBinary.Node{Tag: "reject", Attrs: waBinary.Attrs{"call-id": callID, "call-creator": callCreator, "count": "0"}}
 	return callWrap(to, nil, action)
 }
 
