@@ -57,8 +57,15 @@ const maxStaleOffers = 256
 func offerQueuedTooLong(callNode *waBinary.Node) bool {
 	// Source of truth: WAWebVoipIncomingOfferRoute (WA Web 1057172481) isFreshIncomingOffer: t.is_call_ended !== true && t.e < 3e4
 	queued, err := strconv.ParseUint(callNode.AttrGetter().OptionalString("e"), 10, 32)
-	return err == nil && queued >= staleOfferQueueTime
+	// ASSUMPTION: e counts queued seconds (0 on live delivery), as WA Web reads it into
+	// queuedMs. A value shaped like a Unix timestamp would contradict that, so it never
+	// marks an offer stale.
+	return err == nil && queued >= staleOfferQueueTime && queued < maxPlausibleOfferQueueTime
 }
+
+// maxPlausibleOfferQueueTime is far beyond any offline-queue age (about 30 years);
+// anything at or above it is not read as a queue time.
+const maxPlausibleOfferQueueTime = 1_000_000_000
 
 // markStaleOffer records a replayed offer the engine must not ring.
 func (e *engine) markStaleOffer(callID string) {

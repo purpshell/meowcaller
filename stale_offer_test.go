@@ -19,7 +19,7 @@ func offerWrapper(queued string) *waBinary.Node {
 }
 
 func TestOfferQueuedTooLongFollowsWAWebFreshness(t *testing.T) {
-	for queued, want := range map[string]bool{"": false, "0": false, "29": false, "30": true, "177": true, "junk": false} {
+	for queued, want := range map[string]bool{"": false, "0": false, "29": false, "30": true, "177": true, "junk": false, "1766847151": false} {
 		if got := offerQueuedTooLong(offerWrapper(queued)); got != want {
 			t.Errorf("e=%q: stale = %v, want %v", queued, got, want)
 		}
