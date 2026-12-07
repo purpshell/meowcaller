@@ -7,6 +7,15 @@ All notable changes to meowcaller, tracked per module. Format loosely follows
 
 ## [Unreleased]
 
+### player — `implemented`
+
+- `Player` now hands the encoder exactly `FrameSamples` per frame. Longer
+  source frames are split across ticks, shorter ones are joined, an empty read
+  from a live source sends silence, and the last partial frame is zero-padded on
+  EOF. The encoder refuses any other length, and the send loop then sent nothing
+  for that tick, so a source that forwarded the multi-frame blocks the receive
+  path delivers (video calls) played no audio at all (#54).
+
 ### engine/group-video — `implemented`
 
 - `StartVideo` in a group video call now turns the camera on directly: the
