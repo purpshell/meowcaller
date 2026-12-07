@@ -34,6 +34,11 @@ func TestOfferAdvertisesVideo(t *testing.T) {
 	if _, has := video.Attrs["orientation"]; has {
 		t.Error("video offer must not carry legacy orientation attr")
 	}
+	for _, attr := range []string{"screen_width", "screen_height"} {
+		if got, _ := attrString(video, attr); got != "0" {
+			t.Errorf("1:1 video offer %s = %q, want 0", attr, got)
+		}
+	}
 	capability, ok := getChild(t, offer, "capability")
 	if !ok {
 		t.Fatal("video offer capability child missing")
@@ -229,5 +234,17 @@ func TestVideoAckPreservesCompanionRouting(t *testing.T) {
 	}
 	if got := ack.AttrGetter().JID("recipient"); got != recipient {
 		t.Fatalf("recipient = %s, want %s", got, recipient)
+	}
+}
+
+// TestGroupVideoOfferKeepsScreenGeometry pins the group-call <video> shape, which
+// keeps the 1920x1080 geometry a 1:1 offer must not send.
+func TestGroupVideoOfferKeepsScreenGeometry(t *testing.T) {
+	video := groupVideoOfferNode()
+	if w, _ := attrString(video, "screen_width"); w != "1920" {
+		t.Errorf("group video offer screen_width = %q, want 1920", w)
+	}
+	if h, _ := attrString(video, "screen_height"); h != "1080" {
+		t.Errorf("group video offer screen_height = %q, want 1080", h)
 	}
 }
