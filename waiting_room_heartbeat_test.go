@@ -72,7 +72,11 @@ func TestWaitingRoomHeartbeatSuccessResetsFailures(t *testing.T) {
 		return nil
 	}
 	eng.startWaitingRoomHeartbeat("CID")
-	for sends.Load() < 12 {
+	deadline := time.Now().Add(2 * time.Second)
+	for sends.Load() < 12 && call.State() != CallPhaseEnded {
+		if time.Now().After(deadline) {
+			t.Fatalf("only %d heartbeats sent", sends.Load())
+		}
 		time.Sleep(time.Millisecond)
 	}
 	if call.State() == CallPhaseEnded {
