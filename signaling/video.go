@@ -108,9 +108,24 @@ func BuildVideoAck(original *waBinary.Node) (waBinary.Node, bool) {
 	return waBinary.Node{Tag: "ack", Attrs: attrs}, true
 }
 
-// videoOfferNode builds the <video> advertisement for an <offer> (sits after the
-// <audio> children, before <net>).
+// videoOfferNode builds the <video> advertisement for a 1:1 <offer> (sits after
+// the <audio> children, before <net>). A 1:1 offer carries no screen geometry:
+// WA Web sends 0x0, and a callee given 1920x1080 answers but never renders the
+// stream.
 func videoOfferNode() waBinary.Node {
+	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/694e8185d12493f7f3d5f09082e647da8b0f91ec/wacore/src/stanza/call.rs#L947-L955
+	return waBinary.Node{Tag: "video", Attrs: waBinary.Attrs{
+		"enc":                videoOfferEncH264,
+		"dec":                videoOfferDecH264,
+		"screen_width":       "0",
+		"screen_height":      "0",
+		"device_orientation": "0",
+	}}
+}
+
+// groupVideoOfferNode builds the <video> advertisement for a group <offer>, which
+// keeps the 1920x1080 geometry.
+func groupVideoOfferNode() waBinary.Node {
 	return waBinary.Node{Tag: "video", Attrs: waBinary.Attrs{
 		"enc":                videoOfferEncH264,
 		"dec":                videoOfferDecH264,

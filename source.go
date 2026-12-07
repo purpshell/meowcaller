@@ -1,6 +1,7 @@
 package meowcaller
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -283,6 +284,9 @@ func MP3File(path string) (AudioSource, error) {
 	return fs, nil
 }
 
+// opusTagsMagic starts the Ogg/Opus comment header packet.
+var opusTagsMagic = []byte("OpusTags")
+
 // OpusFile streams an Ogg/Opus file as 16 kHz mono FrameSamples frames. It reads the
 // Ogg pages, decodes each Opus packet to 16 kHz mono PCM, and frames the result.
 func OpusFile(path string) (AudioSource, error) {
@@ -316,7 +320,9 @@ func OpusFile(path string) (AudioSource, error) {
 			if err != nil {
 				return false, err
 			}
-			if len(packet) == 0 {
+			// The OpusTags comment header (RFC 7845 section 5.2) follows the
+			// OpusHead that oggreader already consumed. It is metadata, not audio.
+			if len(packet) == 0 || bytes.HasPrefix(packet, opusTagsMagic) {
 				continue
 			}
 			n, derr := dec.DecodeToFloat32(packet, out)

@@ -34,7 +34,7 @@ const (
 )
 
 type videoReceiveState struct {
-	assembler   rtp.H264AccessUnitAssembler
+	assembler   rtp.H264ReorderingAssembler
 	orientation int
 }
 
@@ -573,7 +573,7 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 			}
 			frame := silence
 			if player, _ := callPlayerSink(call); player != nil {
-				if f := player.nextFrame(); f != nil {
+				if f := player.nextFrame(); f != nil && (call == nil || !call.IsMuted()) {
 					frame = f
 				}
 			}
@@ -595,6 +595,7 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 			if txCount++; txCount == 1 {
 				log.Info().Int("bytes", len(packet)).Msg("first RTP sent to relay, outbound media flowing")
 				e.c.diag.Emit("meta", map[string]any{"event": "first_rtp_sent", "call_id": callID, "bytes": len(packet)})
+				go e.markMediaFlowing(callID, call)
 			}
 		}
 	}()
@@ -805,6 +806,8 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 
 	buf := make([]byte, 1500)
 	var rtpIn, rtpSeen, unprotectFail, rtpInspect, vidIn, appDataIn, appDataUnprotectFail, videoUnprotectFail, videoFrameIn, videoSinkMissing, rtcpIn, rtcpAuthFail, groupForwardingInvalid uint64
+	lateAudio := newLateAudioFilter()
+	var lateAudioDropped uint64
 	for {
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -819,7 +822,7 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 				if _, active := activeReceivers[receiver]; active {
 					continue
 				}
-				state.assembler = rtp.H264AccessUnitAssembler{}
+				state.assembler = rtp.H264ReorderingAssembler{}
 				delete(lastVideoPLI, receiver.videoSSRC)
 				delete(videoReceiveStates, receiver)
 			}
@@ -1011,7 +1014,8 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 				})
 			}
 			videoWirePacket++
-			frame, complete, recoveryNeeded := videoState.assembler.Push(
+			frames, recoveryNeeded := videoState.assembler.Push(
+				time.Now(),
 				vh.SequenceNumber,
 				vh.Marker,
 				media.Payload,
@@ -1025,7 +1029,7 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 					log.Warn().Err(feedbackErr).Uint32("ssrc", vh.Ssrc).Msg("failed to request video keyframe after RTP loss")
 				}
 			}
-			if complete {
+			for _, frame := range frames {
 				if videoWireFrame < videoWireFrameLimit {
 					e.c.diag.Emit("video_wire", map[string]any{
 						"event": "access_unit", "direction": "in", "call_id": callID,
@@ -1078,6 +1082,13 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 			})
 			continue
 		}
+		if lateAudio.late(vh.Ssrc, vh.SequenceNumber) {
+			if lateAudioDropped++; lateAudioDropped == 1 {
+				log.Debug().Uint32("ssrc", vh.Ssrc).Uint16("seq", vh.SequenceNumber).Msg("dropping late or duplicate audio RTP")
+			}
+			e.c.diag.Emit("rtp", map[string]any{"event": "late_dropped", "ssrc": vh.Ssrc, "seq": vh.SequenceNumber})
+			continue
+		}
 		audio, ok := audioReceivers.DecodeAudio(pkt)
 		if !ok {
 			if unprotectFail++; unprotectFail == 1 {
@@ -1086,6 +1097,7 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 			e.c.diag.Emit("srtp", map[string]any{"event": "unprotect_failed", "ssrc": vh.Ssrc, "bytes": n})
 			continue
 		}
+		lateAudio.accept(vh.Ssrc, vh.SequenceNumber)
 		audioReception.Observe(audio.SSRC, vh.SequenceNumber, audio.Timestamp, uint64(time.Now().UnixMilli()), SampleRate)
 		e.c.diag.Emit("rtp", map[string]any{
 			"event": "in", "ssrc": audio.SSRC, "seq": vh.SequenceNumber,
