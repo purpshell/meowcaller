@@ -176,15 +176,44 @@ func ConnectRelayMedia(relayAddr *net.UDPAddr, opts ...Option) (*RelayMediaChann
 
 	// 4. Pre-negotiated DataChannel id=0. LoggerFactory is required: datachannel
 	// does not default it and dereferences it on construction.
-	dc, err := datachannel.Dial(assoc, 0, &datachannel.Config{
-		Negotiated:    true,
-		Label:         DataChannelLabel,
-		LoggerFactory: logging.NewDefaultLoggerFactory(),
-	})
+	// datachannel.Dial applies the channel type only after a DCEP ACK, which a
+	// pre-negotiated channel never gets, so the stream reliability is set here.
+	stream, err := assoc.OpenStream(0, sctp.PayloadTypeWebRTCBinary)
+	if err != nil {
+		return fail(fmt.Errorf("datachannel open stream: %w", err))
+	}
+	applyMediaReliability(stream)
+	dc, err := datachannel.Client(stream, mediaDataChannelConfig())
 	if err != nil {
 		return fail(fmt.Errorf("datachannel dial: %w", err))
 	}
 	lg.Debug().Str("label", DataChannelLabel).Msg("relay datachannel open")
 
 	return &RelayMediaChannel{udp: udp, dtlsConn: dtlsConn, assoc: assoc, dc: dc, log: lg}, nil
+}
+
+// mediaDataChannelConfig is the relay media DataChannel: pre-negotiated id 0,
+// unordered, with no retransmissions. Media is real-time, so a lost or late
+// packet is dropped rather than retransmitted or held for ordering.
+func mediaDataChannelConfig() *datachannel.Config {
+	// Source of truth: WAWebVoipRelayConnectionUtils (WA Web 1057172481) BASE_DATA_CHANNEL_OPTIONS = {negotiated: true, id: 0, ordered: false, maxRetransmits: 0}
+	return &datachannel.Config{
+		ChannelType:          datachannel.ChannelTypePartialReliableRexmitUnordered,
+		ReliabilityParameter: 0,
+		Negotiated:           true,
+		Label:                DataChannelLabel,
+		LoggerFactory:        logging.NewDefaultLoggerFactory(),
+	}
+}
+
+// reliabilitySetter is the part of *sctp.Stream that sets its delivery mode.
+type reliabilitySetter interface {
+	SetReliabilityParams(unordered bool, relType byte, relVal uint32)
+}
+
+// applyMediaReliability makes a media stream unordered with zero
+// retransmissions, matching mediaDataChannelConfig.
+func applyMediaReliability(s reliabilitySetter) {
+	// Source of truth: WAWebVoipRelayConnectionUtils (WA Web 1057172481) BASE_DATA_CHANNEL_OPTIONS = {negotiated: true, id: 0, ordered: false, maxRetransmits: 0}
+	s.SetReliabilityParams(true, sctp.ReliabilityTypeRexmit, 0)
 }

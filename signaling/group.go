@@ -220,7 +220,7 @@ func BuildInitialGroupOffer(params InitialGroupOfferParams) (waBinary.Node, erro
 	}
 	children := []waBinary.Node{audioOpus("8000"), audioOpus("16000")}
 	if params.Video {
-		children = append(children, videoOfferNode())
+		children = append(children, groupVideoOfferNode())
 	}
 	children = append(children,
 		waBinary.Node{Tag: "net", Attrs: waBinary.Attrs{"medium": "3"}},
@@ -258,7 +258,7 @@ func BuildGroupInviteOffer(params GroupInviteOfferParams) (waBinary.Node, error)
 	}
 	children := []waBinary.Node{audioOpus("16000")}
 	if params.Video {
-		children = append(children, videoOfferNode())
+		children = append(children, groupVideoOfferNode())
 	}
 	children = append(children,
 		waBinary.Node{Tag: "net", Attrs: waBinary.Attrs{"medium": "2"}},
@@ -520,8 +520,16 @@ func parseGroupRelayEndpoint(node *waBinary.Node) (GroupCallRelayEndpoint, error
 	if endpoint.RelayID, _, err = optionalUint32Attr(attrs, "relay_id"); err != nil {
 		return endpoint, err
 	}
-	if endpoint.TokenID, _, err = optionalUint32Attr(attrs, "token_id"); err != nil {
+	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/694e8185d12493f7f3d5f09082e647da8b0f91ec/wacore/src/stanza/group_call.rs#L745-L751
+	// A cross-region relay names its token xtoken_id instead of token_id.
+	var hasToken bool
+	if endpoint.TokenID, hasToken, err = optionalUint32Attr(attrs, "token_id"); err != nil {
 		return endpoint, err
+	}
+	if !hasToken {
+		if endpoint.TokenID, _, err = optionalUint32Attr(attrs, "xtoken_id"); err != nil {
+			return endpoint, err
+		}
 	}
 	if endpoint.AuthTokenID, _, err = optionalUint32Attr(attrs, "auth_token_id"); err != nil {
 		return endpoint, err
