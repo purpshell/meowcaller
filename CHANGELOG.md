@@ -7,6 +7,12 @@ All notable changes to meowcaller, tracked per module. Format loosely follows
 
 ## [Unreleased]
 
+### e2e/barback — `implemented`
+
+- Added an opt-in end-to-end harness in its own module (`e2e/`). It pairs two
+  linked devices against a Barback binary named by `BARBACK_BIN` and places a
+  1:1 call that must carry audio both ways.
+
 ### media/group-runtime — `KAT-verified`
 
 - Hardened live group-call teardown by closing and detaching audio endpoints,
