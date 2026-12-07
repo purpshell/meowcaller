@@ -7,6 +7,14 @@ All notable changes to meowcaller, tracked per module. Format loosely follows
 
 ## [Unreleased]
 
+### relay/tokens — `implemented`
+
+- A `<te2>` relay endpoint that names its token with `xtoken_id` (a
+  cross-region relay) now uses that token, in the 1:1 offer ack and in a
+  group update. It was read as token 0, which belongs to another relay, so the
+  allocate was refused with 452. A valid `token_id` still wins. Ported from
+  whatsapp-rust #1912 and #2220.
+
 ### media/group-runtime — `KAT-verified`
 
 - Hardened live group-call teardown by closing and detaching audio endpoints,
