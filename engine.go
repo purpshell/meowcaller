@@ -37,6 +37,51 @@ type engine struct {
 	sendCallNode    func(context.Context, waBinary.Node) error
 	requestCallNode func(context.Context, waBinary.Node, string) (*waBinary.Node, error)
 	rawCallHookErr  error
+
+	// staleOffers are call-ids whose <offer> the server replayed from the offline
+	// queue too late to ring (see offerQueuedTooLong).
+	staleOffers map[string]struct{}
+}
+
+// staleOfferQueueTime is how long an offer may have waited in the server's
+// offline queue and still ring. WA Web rings an offer only while its <call>
+// wrapper's e (queued seconds) is under 30 s and it is not marked is_call_ended
+// (WAWebVoipIncomingOfferRoute.isFreshIncomingOffer, bundle 1057172481).
+const staleOfferQueueTime = 30
+
+// maxStaleOffers bounds the stale-offer set between the raw hook and onOffer.
+const maxStaleOffers = 256
+
+// offerQueuedTooLong reports whether a raw <call> wrapper says its offer waited
+// in the offline queue for staleOfferQueueTime seconds or more.
+func offerQueuedTooLong(callNode *waBinary.Node) bool {
+	// Source of truth: WAWebVoipIncomingOfferRoute (WA Web 1057172481) isFreshIncomingOffer: t.is_call_ended !== true && t.e < 3e4
+	queued, err := strconv.ParseUint(callNode.AttrGetter().OptionalString("e"), 10, 32)
+	return err == nil && queued >= staleOfferQueueTime
+}
+
+// markStaleOffer records a replayed offer the engine must not ring.
+func (e *engine) markStaleOffer(callID string) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.staleOffers == nil {
+		e.staleOffers = map[string]struct{}{}
+	}
+	if len(e.staleOffers) >= maxStaleOffers {
+		clear(e.staleOffers)
+	}
+	e.staleOffers[callID] = struct{}{}
+}
+
+// takeStaleOffer reports and forgets whether callID was marked stale.
+func (e *engine) takeStaleOffer(callID string) bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if _, ok := e.staleOffers[callID]; !ok {
+		return false
+	}
+	delete(e.staleOffers, callID)
+	return true
 }
 
 // engineCall is the engine's per-call state: the public Call handle plus the inputs
@@ -509,6 +554,12 @@ func (e *engine) placeCall(ctx context.Context, target string, opts CallOptions)
 // OnIncomingCall listener. Only the <accept> is deferred to Answer.
 func (e *engine) onOffer(ev *events.CallOffer) {
 	// Source of truth: https://github.com/purpshell/meowcaller/blob/33854919e64bdd4b053054ac9764d8fc63027b57/datasheets/voip-group-invite-accept.md#L28-L40
+	// An offer replayed from the offline queue after the caller stopped ringing
+	// cannot be answered; WA Web does not ring it either.
+	if e.takeStaleOffer(ev.CallID) {
+		e.c.log.Info().Str("call_id", ev.CallID).Msg("ignoring offer replayed from the offline queue; not a live call")
+		return
+	}
 	groupSnapshot, isGroup, groupErr := signaling.ParseGroupInviteSnapshot(ev.Data)
 	if groupErr != nil {
 		e.c.log.Warn().Err(groupErr).Str("call_id", ev.CallID).Msg("parse inbound group offer failed")
@@ -1053,6 +1104,12 @@ func (e *engine) onCallAck(ack *waBinary.Node) {
 func (e *engine) onCallRaw(callNode *waBinary.Node) bool {
 	kids := callNode.GetChildren()
 	if len(kids) == 0 {
+		return false
+	}
+	if kids[0].Tag == "offer" && offerQueuedTooLong(callNode) {
+		if callID := kids[0].AttrGetter().OptionalString("call-id"); callID != "" {
+			e.markStaleOffer(callID)
+		}
 		return false
 	}
 	switch kids[0].Tag {
