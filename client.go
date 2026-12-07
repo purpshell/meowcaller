@@ -25,6 +25,7 @@ type Client struct {
 	diag *diag.Recorder
 	eng  *engine
 
+	offerGate       func(IncomingOffer) bool
 	mediaPacketConn func(relayAddr *net.UDPAddr) (net.PacketConn, error)
 
 	getGroupInfo func(context.Context, types.JID) (*types.GroupInfo, error)
@@ -56,6 +57,7 @@ func NewClient(wa *whatsmeow.Client, opts ...Option) *Client {
 	cfg := resolveConfig(opts)
 	c := &Client{
 		wa: wa, log: cfg.log, diag: cfg.diag,
+		offerGate:       cfg.offerGate,
 		mediaPacketConn: cfg.mediaPacketConn,
 		getGroupInfo:    wa.GetGroupInfo,
 		ownGroupJIDs: func() []types.JID {
@@ -212,6 +214,14 @@ func remoteGroupCallTargets(
 		targets = append(targets, target.String())
 	}
 	return targets
+}
+
+// HookError reports whether the library could install its handlers into the
+// wrapped whatsmeow client. When it is not nil, inbound offers still arrive as
+// whatsmeow events but outbound calls and relay allocation do not work, so a
+// caller should treat calls as unavailable. Check it after a whatsmeow update.
+func (c *Client) HookError() error {
+	return c.eng.requireRawCallAdapter()
 }
 
 // OnIncomingCall registers the listener fired for each inbound call offer. The handler
