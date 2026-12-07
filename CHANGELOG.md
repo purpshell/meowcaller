@@ -7,6 +7,15 @@ All notable changes to meowcaller, tracked per module. Format loosely follows
 
 ## [Unreleased]
 
+### relay/transport — `implemented`
+
+- `WithMediaPacketConn` (client) and `relay.WithPacketConn` let the caller
+  supply the datagram socket each relay media connection runs over, for
+  example a SOCKS5 UDP association, so media can leave through the same exit
+  as signalling. Without it a host UDP socket is bound as before. A factory
+  that returns no socket and no error fails the connect. whatsapp-rust has the
+  same hook (#1849). Carries over #44 (@viktorvillalobos).
+
 ### engine/ack — `implemented`
 
 - A server error ack ends a 1:1 call only when it acks our `<offer>` (or has

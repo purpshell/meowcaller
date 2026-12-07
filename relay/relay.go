@@ -1,6 +1,7 @@
 package relay
 
 import (
+	"errors"
 	"fmt"
 	"net"
 
@@ -143,7 +144,7 @@ func ConnectRelayMedia(relayAddr *net.UDPAddr, opts ...Option) (*RelayMediaChann
 	}
 
 	// 1. UDP socket.
-	udp, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4zero, Port: 0})
+	udp, err := openMediaSocket(cfg, relayAddr)
 	if err != nil {
 		lg.Debug().Err(err).Msg("relay media connect failed")
 		return nil, &CallTransportError{Op: "connect", Err: fmt.Errorf("bind udp: %w", err)}
@@ -190,6 +191,22 @@ func ConnectRelayMedia(relayAddr *net.UDPAddr, opts ...Option) (*RelayMediaChann
 	lg.Debug().Str("label", DataChannelLabel).Msg("relay datachannel open")
 
 	return &RelayMediaChannel{udp: udp, dtlsConn: dtlsConn, assoc: assoc, dc: dc, log: lg}, nil
+}
+
+// openMediaSocket returns the datagram socket for one relay connection: the
+// caller's, when WithPacketConn is set, or a host UDP socket.
+func openMediaSocket(cfg config, relayAddr *net.UDPAddr) (net.PacketConn, error) {
+	if cfg.packetConn == nil {
+		return net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4zero, Port: 0})
+	}
+	conn, err := cfg.packetConn(relayAddr)
+	if err != nil {
+		return nil, err
+	}
+	if conn == nil {
+		return nil, errors.New("media packet conn factory returned no socket")
+	}
+	return conn, nil
 }
 
 // mediaDataChannelConfig is the relay media DataChannel: pre-negotiated id 0,
