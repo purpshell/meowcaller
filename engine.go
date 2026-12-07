@@ -83,6 +83,9 @@ type engineCall struct {
 	inviteSelfDevice  groupCallDevice
 	invitePeerDevice  groupCallDevice
 
+	// rungDevices are the callee devices an outgoing 1:1 offer rang. The first
+	// accept or decline takes them to dismiss the others, once.
+	rungDevices []types.JID
 	// An outgoing call's peer has preaccepted, and our first RTP has gone out.
 	// The initial <mute_v2> waits for both.
 	peerPreaccepted bool
@@ -492,6 +495,7 @@ func (e *engine) placeCall(ctx context.Context, target string, opts CallOptions)
 	m.creator = self
 	m.from = peerLID
 	m.direction = CallDirectionOutgoing
+	m.rungDevices = append([]types.JID(nil), devices...)
 	m.localVideo = opts.Video
 	m.remoteVideo = opts.Video
 	m.inviteSelfDevice = groupCallDevice{
@@ -984,6 +988,7 @@ func (e *engine) onAccept(ev *events.CallAccept) {
 	if m.call != nil {
 		m.call.markPeerAccepted()
 	}
+	e.dismissOtherCalleeDevices(ev.CallID, ev.From, terminateReasonAcceptedElsewhere)
 	e.c.log.Info().
 		Str("call_id", ev.CallID).
 		Str("from", ev.From.String()).
@@ -1035,20 +1040,99 @@ func preferQualifiedPeer(current string, signaled types.JID) string {
 	return signaled.String()
 }
 
-// onReject tears down an outgoing call when the peer declines it.
+const (
+	terminateReasonAcceptedElsewhere = "accepted_elsewhere"
+	terminateReasonRejectedElsewhere = "rejected_elsewhere"
+	rejectReasonBusy                 = "busy"
+	rejectReasonEnc                  = "enc"
+)
+
+// onReject handles a <reject>. Only a decline of our outgoing 1:1 call ends it.
+// A reject speaks for the device that sent it: busy or enc means that device
+// cannot take the call while the callee's other devices still ring, a group
+// participant's reject is that participant's, and on an inbound call it comes
+// from another device of this account declining for itself (the caller's
+// <terminate> is what ends the call there).
 func (e *engine) onReject(ev *events.CallReject) {
+	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/694e8185d12493f7f3d5f09082e647da8b0f91ec/src/voip/direct_ingress.rs#L506-L520
 	m := e.lookup(ev.CallID)
 	if m == nil {
 		return
 	}
+	reason := ""
+	if ev.Data != nil {
+		reason = ev.Data.AttrGetter().OptionalString("reason")
+	}
 	e.c.log.Info().
 		Str("call_id", ev.CallID).
 		Str("from", ev.From.String()).
+		Str("reason", reason).
 		Msg("peer rejected call")
 	e.c.diag.Emit("meta", map[string]any{
-		"event": "peer_reject", "call_id": ev.CallID, "from": ev.From.String(),
+		"event": "peer_reject", "call_id": ev.CallID, "from": ev.From.String(), "reason": reason,
 	})
+	switch {
+	case m.group:
+		e.c.log.Debug().Str("call_id", ev.CallID).Msg("group participant reject keeps the call")
+		return
+	case m.direction == CallDirectionIncoming:
+		e.c.log.Debug().Str("call_id", ev.CallID).Msg("reject on an inbound call; waiting for the caller's terminate")
+		return
+	case reason == rejectReasonBusy || reason == rejectReasonEnc:
+		e.c.log.Debug().Str("call_id", ev.CallID).Msg("per-device reject; other callee devices keep ringing")
+		return
+	}
+	e.dismissOtherCalleeDevices(ev.CallID, ev.From, terminateReasonRejectedElsewhere)
 	e.finishCall(ev.CallID, "rejected")
+}
+
+// dismissOtherCalleeDevices tells the callee devices an outgoing offer rang,
+// except the one that answered or declined, to stop ringing. WhatsApp leaves this
+// to the caller: one <terminate reason=...> per device, addressed to the device.
+func (e *engine) dismissOtherCalleeDevices(callID string, answerer types.JID, reason string) {
+	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/694e8185d12493f7f3d5f09082e647da8b0f91ec/src/voip/direct_ingress.rs#L522-L604
+	e.mu.Lock()
+	m := e.calls[callID]
+	if m == nil || m.group || m.direction != CallDirectionOutgoing || len(m.rungDevices) == 0 {
+		e.mu.Unlock()
+		return
+	}
+	devices := m.rungDevices
+	m.rungDevices = nil
+	creator := m.creator
+	e.mu.Unlock()
+	if reason == terminateReasonAcceptedElsewhere && !sharesUserWithAny(devices, answerer) {
+		// The accept names its sender in another identity space than the devices we
+		// rang (a phone-number JID for a LID offer), so the answering device cannot
+		// be told apart from its siblings, and dismissing them could end the call
+		// that was just accepted.
+		e.c.log.Debug().Str("call_id", callID).Str("from", answerer.String()).Msg("accept sender not among rung devices; not dismissing siblings")
+		return
+	}
+	for _, dev := range devices {
+		if dev.User == answerer.User && dev.Server == answerer.Server && dev.Device == answerer.Device {
+			continue
+		}
+		term := signaling.BuildTerminate(&signaling.TerminateParams{
+			CallID: callID, To: dev, CallCreator: creator, Reason: &reason,
+		})
+		term.Attrs["id"] = e.nextCallNodeID()
+		if err := e.transmitCallNode(context.Background(), term); err != nil {
+			e.c.log.Warn().Err(err).Str("call_id", callID).Str("device", dev.String()).Msg("dismiss callee device failed")
+			continue
+		}
+		e.c.log.Debug().Str("call_id", callID).Str("device", dev.String()).Str("reason", reason).Msg("dismissed callee device")
+	}
+}
+
+// sharesUserWithAny reports whether jid has the user and server of any device.
+func sharesUserWithAny(devices []types.JID, jid types.JID) bool {
+	for _, dev := range devices {
+		if dev.User == jid.User && dev.Server == jid.Server {
+			return true
+		}
+	}
+	return false
 }
 
 // rlProbe is one relay candidate from a relaylatency probe.
