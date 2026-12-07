@@ -246,3 +246,18 @@ func TestParseCallControlEnvelopeAllowsRekeyWithoutTimestamp(t *testing.T) {
 		t.Fatalf("envelope = %+v", envelope)
 	}
 }
+
+// TestGroupRelayEndpointTakesItsXTokenID is a group_update endpoint that names its
+// token with xtoken_id and no token_id.
+func TestGroupRelayEndpointTakesItsXTokenID(t *testing.T) {
+	node := waBinary.Node{Tag: "te2", Attrs: waBinary.Attrs{
+		"relay_id": "0", "relay_name": "bsb1c01", "auth_token_id": "0", "c2r_rtt": "7", "xtoken_id": "2",
+	}, Content: []byte{57, 144, 1, 57, 0x0d, 0x96}}
+	endpoint, err := parseGroupRelayEndpoint(&node)
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	if endpoint.TokenID != 2 {
+		t.Fatalf("token id = %d, want 2 from xtoken_id", endpoint.TokenID)
+	}
+}

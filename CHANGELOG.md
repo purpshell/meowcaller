@@ -16,6 +16,90 @@ All notable changes to meowcaller, tracked per module. Format loosely follows
   for that tick, so a source that forwarded the multi-frame blocks the receive
   path delivers (video calls) played no audio at all (#54).
 
+### engine/group-video — `implemented`
+
+- `StartVideo` in a group video call now turns the camera on directly: the
+  sender opens ungated and `<video state=1 dec=H264>` goes to the call. It used
+  to run the 1:1 upgrade handshake (`state=11`), which no group participant
+  answers, so outbound video stayed gated for the rest of the call. An audio
+  group call refuses `StartVideo`. Ported from whatsapp-rust #2221.
+
+### relay/tokens — `implemented`
+
+- A `<te2>` relay endpoint that names its token with `xtoken_id` (a
+  cross-region relay) now uses that token, in the 1:1 offer ack and in a
+  group update. It was read as token 0, which belongs to another relay, so the
+  allocate was refused with 452. A valid `token_id` still wins. Ported from
+  whatsapp-rust #1912 and #2220.
+
+### signaling/video — `implemented`
+
+- A 1:1 video `<offer>` now advertises `screen_width="0" screen_height="0"`,
+  as WA Web's call engine emits it. The 1920x1080 it used to send is the group
+  shape; on a 1:1 offer the callee answered but never rendered the stream.
+  Group offers keep 1920x1080.
+
+### engine/reject — `implemented`
+
+- A `<reject>` no longer ends every call. On an outgoing 1:1 call a `busy` or
+  `enc` reject speaks for one device and the callee's other devices keep
+  ringing. A reject on an inbound call comes from another device of this
+  account (for example the hosted `@hosted.lid` device on a coexistence number,
+  #35, or a sibling declining for itself, #47), so the caller's `<terminate>`
+  ends the call instead. A group participant's reject keeps the group call.
+- When a callee device accepts or declines an outgoing 1:1 call, the caller now
+  sends `<terminate reason="accepted_elsewhere">` or `"rejected_elsewhere"` to
+  each other device the offer rang, one stanza per device, so they stop ringing
+  (#39). An accept from a sender outside the rung devices' user (a phone-number
+  JID for a LID offer) dismisses none, since the answering device could be
+  among them.
+- `<reject>` carries `count="0"`, as WA Web sends it.
+
+### relay — `implemented`
+
+- The relay media DataChannel is now unordered with no retransmissions, the
+  options WA Web uses (`WAWebVoipRelayConnectionUtils`: `ordered: false`,
+  `maxRetransmits: 0`). It was reliable and ordered, so one lost packet held
+  back every later one until it was retransmitted. `datachannel.Dial` never
+  applies the channel type to a pre-negotiated channel, so the SCTP stream is
+  configured directly.
+- Audio RTP that arrives after a newer packet of the same stream, or twice, is
+  dropped before decoding. With unordered delivery a late packet would run the
+  decoder backwards and reset the playout buffer. A packet more than 256
+  sequence numbers behind is taken as a restarted stream, not dropped.
+
+### rtp/h264 — `implemented`
+
+- Video RTP behind a sequence gap is held for up to 100 ms (at most 128
+  packets) so a reordered packet can fill the gap before the access unit
+  assembler sees it. Before, any gap dropped video until the next keyframe and
+  asked the peer for one, and the unordered DataChannel makes reordering more
+  common. A gap still open after the hold is taken as loss, as before. Late
+  and duplicate packets are dropped; a jump of 1000 or more ahead, or more
+  than 256 behind, is a restarted stream. The hold length follows
+  whatsapp-rust `fec_receive.rs` (`HOLD_MS`, a local policy there, not a
+  verified WA value). Held packets are given up on the next video packet, not
+  by a timer.
+
+### engine/mute — `implemented`
+
+- An incoming 1:1 call now sends `<accept>` as soon as `Answer` is called.
+  Before, the callee held the accept until the caller's first `<mute_v2>`, so
+  it never accepted a call from a caller that sends none, such as
+  whatsapp-rust. The Barback end-to-end test
+  `TestDirectCallCalleeAcceptReachesCaller` covers a caller that sends
+  `mute_v2` and one that never does.
+- An outgoing 1:1 call announces its microphone state with `<mute_v2>` once
+  the callee has preaccepted and its media is flowing.
+- Added `Call.SetMuted` and `Call.IsMuted`. A muted call sends silence instead of
+  the Player's audio and announces the new state to the peer.
+
+### e2e/barback — `implemented`
+
+- Added an opt-in end-to-end harness in its own module (`e2e/`). It pairs two
+  linked devices against a Barback binary named by `BARBACK_BIN` and places a
+  1:1 call that must carry audio both ways.
+
 ### media/group-runtime — `KAT-verified`
 
 - Hardened live group-call teardown by closing and detaching audio endpoints,
