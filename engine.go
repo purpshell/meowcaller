@@ -268,6 +268,18 @@ func (e *engine) transitionVideo(callID string, transition int) error {
 		e.mu.Unlock()
 		return errors.New("meowcaller: call is not active")
 	}
+	if m.group && transition == signaling.VideoStateUpgradeRequestV2 {
+		// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/694e8185d12493f7f3d5f09082e647da8b0f91ec/src/voip/facade.rs#L4536-L4553
+		// A group call has no upgrade handshake: no participant answers a state=11,
+		// so the gated sender would never open. The roster sets the media mode, and
+		// turning the camera on is a plain enabled announcement.
+		video := m.groupUpdate != nil && m.groupUpdate.Media == "video"
+		e.mu.Unlock()
+		if !video {
+			return errors.New("meowcaller: group call is not a video call")
+		}
+		return e.setVideoEnabled(callID, true)
+	}
 	to, creator, sender := m.from, m.creator, m.videoTx
 	localVideoActive := m.localVideo
 	switch transition {
