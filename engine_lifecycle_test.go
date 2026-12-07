@@ -583,3 +583,55 @@ func TestFinishCallClosesAttachedAudioDevices(t *testing.T) {
 		t.Fatalf("audio sink close count = %d, want 1", sink.closeCount)
 	}
 }
+
+func TestSetMutedAnnouncesMuteState(t *testing.T) {
+	eng, call := testEngineWithOutgoingCall()
+	var sent []waBinary.Node
+	eng.sendCallNode = func(_ context.Context, node waBinary.Node) error {
+		sent = append(sent, node)
+		return nil
+	}
+	if err := call.SetMuted(true); err != nil {
+		t.Fatalf("SetMuted: %v", err)
+	}
+	if !call.IsMuted() {
+		t.Fatal("call not marked muted")
+	}
+	if len(sent) != 1 {
+		t.Fatalf("sent %d stanzas, want 1", len(sent))
+	}
+	action := sent[0].GetChildren()[0]
+	if action.Tag != "mute_v2" || action.AttrGetter().String("mute-state") != "1" {
+		t.Fatalf("sent %v, want mute_v2 mute-state=1", action)
+	}
+	if to := sent[0].AttrGetter().JID("to"); to != peerJID() {
+		t.Fatalf("mute_v2 to %v, want %v", to, peerJID())
+	}
+}
+
+func TestOutgoingCallAnnouncesInitialMuteStateOnce(t *testing.T) {
+	eng, call := testEngineWithOutgoingCall()
+	var sent []waBinary.Node
+	eng.sendCallNode = func(_ context.Context, node waBinary.Node) error {
+		sent = append(sent, node)
+		return nil
+	}
+	eng.announceInitialMuteState(call.ID(), call)
+	eng.announceInitialMuteState(call.ID(), call)
+	if len(sent) != 1 {
+		t.Fatalf("sent %d stanzas, want exactly one initial mute_v2", len(sent))
+	}
+	if state := sent[0].GetChildren()[0].AttrGetter().String("mute-state"); state != "0" {
+		t.Fatalf("initial mute-state %q, want 0", state)
+	}
+}
+
+func TestIncomingCallDoesNotAnnounceInitialMuteState(t *testing.T) {
+	eng, call := testEngineWithOutgoingCall()
+	eng.calls[call.ID()].direction = CallDirectionIncoming
+	eng.sendCallNode = func(context.Context, waBinary.Node) error {
+		t.Fatal("incoming call announced an initial mute state")
+		return nil
+	}
+	eng.announceInitialMuteState(call.ID(), call)
+}

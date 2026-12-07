@@ -749,6 +749,54 @@ func (e *engine) hangup(c *Call) error {
 	return nil
 }
 
+// sendMuteState announces this side's microphone state to the peer with
+// <mute_v2>, addressed like the call's other signaling.
+func (e *engine) sendMuteState(callID string, muted bool) error {
+	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/694e8185d12493f7f3d5f09082e647da8b0f91ec/src/voip/direct_control.rs#L9-L31
+	e.mu.Lock()
+	m := e.calls[callID]
+	if m == nil {
+		e.mu.Unlock()
+		return fmt.Errorf("meowcaller: unknown call %s", callID)
+	}
+	to, creator := m.from, m.creator
+	if m.group {
+		to = types.NewJID(callID, "call")
+	}
+	e.mu.Unlock()
+	state := "0"
+	if muted {
+		state = "1"
+	}
+	node := signaling.BuildMuteV2(callID, to, creator, state)
+	node.Attrs["id"] = e.nextCallNodeID()
+	if err := e.transmitCallNode(context.Background(), node); err != nil {
+		return fmt.Errorf("meowcaller: send mute_v2: %w", err)
+	}
+	e.c.log.Debug().Str("call_id", callID).Bool("muted", muted).Msg("announced local mute state")
+	return nil
+}
+
+// announceInitialMuteState sends the caller's first <mute_v2> once its media is
+// flowing. A WhatsApp callee holds its <accept> until the caller's first mute_v2,
+// so an outgoing 1:1 call must announce its state or the callee never accepts.
+func (e *engine) announceInitialMuteState(callID string, call *Call) {
+	if call == nil {
+		return
+	}
+	m := e.lookup(callID)
+	if m == nil || m.group || m.direction != CallDirectionOutgoing {
+		return
+	}
+	muted, first := call.claimInitialMuteAnnouncement()
+	if !first {
+		return
+	}
+	if err := e.sendMuteState(callID, muted); err != nil {
+		e.c.log.Warn().Err(err).Str("call_id", callID).Msg("initial mute_v2 announcement failed")
+	}
+}
+
 // onRelay records relay data from a relaylatency/transport/ack stanza and starts media
 // once both the callKey and the relay endpoint are known.
 func (e *engine) onRelay(callID string, data *waBinary.Node) {

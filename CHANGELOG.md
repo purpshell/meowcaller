@@ -7,6 +7,16 @@ All notable changes to meowcaller, tracked per module. Format loosely follows
 
 ## [Unreleased]
 
+### engine/mute — `implemented`
+
+- An outgoing 1:1 call now announces its microphone state with `<mute_v2>`
+  once its media is flowing. A callee defers `<accept>` until the caller's first
+  `mute_v2`, so before this a meowcaller-to-meowcaller call never got its
+  accept. Reproduced with the Barback end-to-end test
+  `TestDirectCallCalleeAcceptReachesCaller`, which now passes.
+- Added `Call.SetMuted` and `Call.IsMuted`. A muted call sends silence instead of
+  the Player's audio and announces the new state to the peer.
+
 ### e2e/barback — `implemented`
 
 - Added an opt-in end-to-end harness in its own module (`e2e/`). It pairs two
