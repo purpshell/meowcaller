@@ -61,6 +61,14 @@ All notable changes to meowcaller, tracked per module. Format loosely follows
   the lost update on the previous source, and the full race suite passes.
   Live provider ordering remains unverified.
 
+### call-link/waiting-room — `implemented`
+
+- A pending call-link join sends its waiting-room heartbeat every 10 s, WA
+  Web's `heartbeat_interval_s` default, instead of every 15 s. Three heartbeats
+  in a row that cannot be sent end the join with reason
+  `waiting_room_heartbeat_failed`; before, failures were logged at debug and
+  the call waited forever.
+
 ### source/opus — `implemented`
 
 - `OpusFile` skips the `OpusTags` comment header. It passed that packet to the
