@@ -4,12 +4,14 @@ import (
 	"context"
 	"errors"
 	"strconv"
+	"sync"
 	"testing"
+	"time"
 
-	"github.com/purpshell/meowcaller/signaling"
 	waBinary "github.com/polymorfa/hypermeow/binary"
 	"github.com/polymorfa/hypermeow/types"
 	"github.com/polymorfa/hypermeow/types/events"
+	"github.com/purpshell/meowcaller/signaling"
 )
 
 type lifecycleAudioSource struct {
@@ -581,5 +583,181 @@ func TestFinishCallClosesAttachedAudioDevices(t *testing.T) {
 	}
 	if sink.closeCount != 1 {
 		t.Fatalf("audio sink close count = %d, want 1", sink.closeCount)
+	}
+}
+
+func TestSetMutedAnnouncesMuteState(t *testing.T) {
+	eng, call := testEngineWithOutgoingCall()
+	var sent []waBinary.Node
+	eng.sendCallNode = func(_ context.Context, node waBinary.Node) error {
+		sent = append(sent, node)
+		return nil
+	}
+	if err := call.SetMuted(true); err != nil {
+		t.Fatalf("SetMuted: %v", err)
+	}
+	if !call.IsMuted() {
+		t.Fatal("call not marked muted")
+	}
+	if len(sent) != 1 {
+		t.Fatalf("sent %d stanzas, want 1", len(sent))
+	}
+	action := sent[0].GetChildren()[0]
+	if action.Tag != "mute_v2" || action.AttrGetter().String("mute-state") != "1" {
+		t.Fatalf("sent %v, want mute_v2 mute-state=1", action)
+	}
+	if to := sent[0].AttrGetter().JID("to"); to != peerJID() {
+		t.Fatalf("mute_v2 to %v, want %v", to, peerJID())
+	}
+}
+
+func TestOutgoingCallAnnouncesInitialMuteStateOnce(t *testing.T) {
+	eng, call := testEngineWithOutgoingCall()
+	var sent []waBinary.Node
+	eng.sendCallNode = func(_ context.Context, node waBinary.Node) error {
+		sent = append(sent, node)
+		return nil
+	}
+	eng.markMediaFlowing(call.ID(), call)
+	if len(sent) != 0 {
+		t.Fatalf("announced mute state before the peer preaccepted: %d stanzas", len(sent))
+	}
+	eng.calls[call.ID()].peerPreaccepted = true
+	eng.announceInitialMuteState(call.ID(), call)
+	eng.markMediaFlowing(call.ID(), call)
+	if len(sent) != 1 {
+		t.Fatalf("sent %d stanzas, want exactly one initial mute_v2", len(sent))
+	}
+	if state := sent[0].GetChildren()[0].AttrGetter().String("mute-state"); state != "0" {
+		t.Fatalf("initial mute-state %q, want 0", state)
+	}
+}
+
+func TestIncomingCallDoesNotAnnounceInitialMuteState(t *testing.T) {
+	eng, call := testEngineWithOutgoingCall()
+	eng.calls[call.ID()].direction = CallDirectionIncoming
+	eng.calls[call.ID()].peerPreaccepted = true
+	eng.calls[call.ID()].mediaFlowing = true
+	eng.sendCallNode = func(context.Context, waBinary.Node) error {
+		t.Fatal("incoming call announced an initial mute state")
+		return nil
+	}
+	eng.announceInitialMuteState(call.ID(), call)
+}
+
+// TestSetMutedDuringInitialAnnouncementLandsLast mutes while the initial
+// mute_v2 is still being sent. The peer must see the muted state last, so the
+// unmuted initial announcement cannot overtake it.
+func TestSetMutedDuringInitialAnnouncementLandsLast(t *testing.T) {
+	eng, call := testEngineWithOutgoingCall()
+	m := eng.calls[call.ID()]
+	m.peerPreaccepted, m.mediaFlowing = true, true
+	var mu sync.Mutex
+	var calls int
+	var states []string
+	sending := make(chan struct{})
+	release := make(chan struct{})
+	eng.sendCallNode = func(_ context.Context, node waBinary.Node) error {
+		mu.Lock()
+		calls++
+		firstCall := calls == 1
+		mu.Unlock()
+		if firstCall {
+			close(sending)
+			<-release
+		}
+		mu.Lock()
+		states = append(states, node.GetChildren()[0].AttrGetter().String("mute-state"))
+		mu.Unlock()
+		return nil
+	}
+	announced := make(chan struct{})
+	go func() {
+		eng.announceInitialMuteState(call.ID(), call)
+		close(announced)
+	}()
+	<-sending
+	muted := make(chan error, 1)
+	go func() { muted <- call.SetMuted(true) }()
+	time.Sleep(50 * time.Millisecond)
+	close(release)
+	<-announced
+	if err := <-muted; err != nil {
+		t.Fatalf("SetMuted: %v", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(states) != 2 || states[1] != "1" {
+		t.Fatalf("mute states on the wire = %v, want the muted state last", states)
+	}
+}
+
+func testEngineWithIncomingCall() (*engine, *Call) {
+	eng, call := testEngineWithOutgoingCall()
+	m := eng.calls[call.ID()]
+	m.direction = CallDirectionIncoming
+	m.localVideo, m.remoteVideo = false, false
+	call.phase = CallPhaseRinging
+	return eng, call
+}
+
+// TestAnswerSendsAcceptAtOnce answers a 1:1 call whose caller never sent a
+// mute_v2. The accept must go out from Answer itself.
+func TestAnswerSendsAcceptAtOnce(t *testing.T) {
+	eng, call := testEngineWithIncomingCall()
+	var sent []waBinary.Node
+	eng.sendCallNode = func(_ context.Context, node waBinary.Node) error {
+		sent = append(sent, node)
+		return nil
+	}
+	if err := call.Answer(); err != nil {
+		t.Fatalf("Answer: %v", err)
+	}
+	if len(sent) != 1 {
+		t.Fatalf("sent %d stanzas, want one accept", len(sent))
+	}
+	accept := sent[0].GetChildren()[0]
+	if accept.Tag != "accept" {
+		t.Fatalf("sent <%s>, want <accept>", accept.Tag)
+	}
+	if to := sent[0].AttrGetter().JID("to"); to != peerJID() {
+		t.Fatalf("accept to %v, want %v", to, peerJID())
+	}
+	if creator := accept.AttrGetter().JID("call-creator"); creator != creatorJID() {
+		t.Fatalf("accept call-creator %v, want %v", creator, creatorJID())
+	}
+	if call.State() != CallPhaseConnecting {
+		t.Fatalf("phase = %d, want connecting", call.State())
+	}
+}
+
+// TestInboundMuteV2OnlyReportsMuteState checks that a caller's mute_v2 after
+// Answer reaches OnMuteState and sends nothing, in particular no second accept.
+func TestInboundMuteV2OnlyReportsMuteState(t *testing.T) {
+	eng, call := testEngineWithIncomingCall()
+	var sent []waBinary.Node
+	eng.sendCallNode = func(_ context.Context, node waBinary.Node) error {
+		sent = append(sent, node)
+		return nil
+	}
+	var states []bool
+	call.OnMuteState(func(muted bool) { states = append(states, muted) })
+	if err := call.Answer(); err != nil {
+		t.Fatalf("Answer: %v", err)
+	}
+	for _, state := range []string{"0", "1"} {
+		eng.onCallRaw(&waBinary.Node{
+			Tag:   "call",
+			Attrs: waBinary.Attrs{"from": peerJID(), "id": "N" + state},
+			Content: []waBinary.Node{{Tag: "mute_v2", Attrs: waBinary.Attrs{
+				"call-id": call.ID(), "call-creator": creatorJID(), "mute-state": state,
+			}}},
+		})
+	}
+	if len(sent) != 1 {
+		t.Fatalf("sent %d stanzas, want only the accept from Answer", len(sent))
+	}
+	if len(states) != 2 || states[0] || !states[1] {
+		t.Fatalf("mute states = %v, want [false true]", states)
 	}
 }
