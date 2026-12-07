@@ -1,17 +1,22 @@
 package meowcaller
 
 import (
+	"net"
+
 	"github.com/purpshell/meowcaller/diag"
 	"github.com/rs/zerolog"
 )
 
-// Option configures optional, non-behavioral aspects of the call/media types —
-// currently the diagnostic logger. The zero configuration logs nothing.
+// Option configures optional aspects of the call/media types: the diagnostic
+// logger, the diagnostics recorder and the media socket. The zero configuration
+// logs nothing and binds host UDP sockets.
 type Option func(*config)
 
 type config struct {
 	log  zerolog.Logger
 	diag *diag.Recorder
+
+	mediaPacketConn func(relayAddr *net.UDPAddr) (net.PacketConn, error)
 }
 
 func resolveConfig(opts []Option) config {
@@ -36,4 +41,13 @@ func WithLogger(l zerolog.Logger) Option {
 // diag emit is a no-op at zero cost.
 func WithDiagnostics(rec *diag.Recorder) Option {
 	return func(c *config) { c.diag = rec }
+}
+
+// WithMediaPacketConn makes every relay media connection run over the datagram
+// socket fn returns instead of a host UDP socket, so media can leave through the
+// same exit as signalling (a SOCKS5 UDP association, for example). fn is called
+// once per relay connection with the relay's address; the call closes the socket
+// when its media stops.
+func WithMediaPacketConn(fn func(relayAddr *net.UDPAddr) (net.PacketConn, error)) Option {
+	return func(c *config) { c.mediaPacketConn = fn }
 }
