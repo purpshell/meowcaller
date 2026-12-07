@@ -28,6 +28,17 @@ All notable changes to meowcaller, tracked per module. Format loosely follows
 
 ### engine/offer — `implemented`
 
+- `WithOfferGate` lets the caller decide, per inbound offer, whether the
+  library engages. A refused offer is not decrypted, gets no `<preaccept>`,
+  starts no media and does not reach `OnIncomingCall`. The gate sees an
+  `IncomingOffer` (call id, sender, creator, group, video).
+- `Client.HookError` reports whether the raw call hook installed into the
+  wrapped whatsmeow client, so a caller can treat calls as unavailable after a
+  whatsmeow update breaks it.
+- Carries over #46 (@viktorvillalobos).
+
+### engine/offer — `implemented`
+
 - An `<offer>` the server replays from the offline queue 30 s or more after it
   was sent (the `<call>` wrapper's `e` attribute) is no longer preaccepted or
   rung. WA Web rings an offer only while `e` is under 30 s
