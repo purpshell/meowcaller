@@ -15,6 +15,9 @@ All notable changes to meowcaller, tracked per module. Format loosely follows
   back every later one until it was retransmitted. `datachannel.Dial` never
   applies the channel type to a pre-negotiated channel, so the SCTP stream is
   configured directly.
+- Audio RTP that arrives after a newer packet of the same stream, or twice, is
+  dropped before decoding. With unordered delivery a late packet would run the
+  decoder backwards and reset the playout buffer.
 
 ### media/group-runtime — `KAT-verified`
 
