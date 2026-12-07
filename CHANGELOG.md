@@ -7,6 +7,12 @@ All notable changes to meowcaller, tracked per module. Format loosely follows
 
 ## [Unreleased]
 
+### source/opus — `implemented`
+
+- `OpusFile` skips the `OpusTags` comment header. It passed that packet to the
+  decoder, which failed with `malformed packet`, so no Ogg/Opus file played. A
+  generated one-second tone fixture covers it (reported in #48).
+
 ### media/group-runtime — `KAT-verified`
 
 - Hardened live group-call teardown by closing and detaching audio endpoints,
