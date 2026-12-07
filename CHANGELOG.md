@@ -7,6 +7,15 @@ All notable changes to meowcaller, tracked per module. Format loosely follows
 
 ## [Unreleased]
 
+### relay — `implemented`
+
+- The relay media DataChannel is now unordered with no retransmissions, the
+  options WA Web uses (`WAWebVoipRelayConnectionUtils`: `ordered: false`,
+  `maxRetransmits: 0`). It was reliable and ordered, so one lost packet held
+  back every later one until it was retransmitted. `datachannel.Dial` never
+  applies the channel type to a pre-negotiated channel, so the SCTP stream is
+  configured directly.
+
 ### media/group-runtime — `KAT-verified`
 
 - Hardened live group-call teardown by closing and detaching audio endpoints,
