@@ -276,6 +276,18 @@ func (e *engine) transitionVideo(callID string, transition int) error {
 		e.mu.Unlock()
 		return errors.New("meowcaller: call is not active")
 	}
+	if m.group && transition == signaling.VideoStateUpgradeRequestV2 {
+		// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/694e8185d12493f7f3d5f09082e647da8b0f91ec/src/voip/facade.rs#L4536-L4553
+		// A group call has no upgrade handshake: no participant answers a state=11,
+		// so the gated sender would never open. The roster sets the media mode, and
+		// turning the camera on is a plain enabled announcement.
+		video := m.groupUpdate != nil && m.groupUpdate.Media == "video"
+		e.mu.Unlock()
+		if !video {
+			return errors.New("meowcaller: group call is not a video call")
+		}
+		return e.setVideoEnabled(callID, true)
+	}
 	to, creator, sender := m.from, m.creator, m.videoTx
 	localVideoActive := m.localVideo
 	switch transition {
@@ -1738,6 +1750,22 @@ func attrUint(n *waBinary.Node, key string) uint32 {
 	return uint32(v)
 }
 
+// relayTokenID is the index of the relay <token> a <te2> endpoint signs its
+// allocate with. A cross-region relay names it xtoken_id instead of token_id;
+// defaulting that to 0 signs with another relay's token and the relay refuses
+// the allocate with 452. A valid token_id still wins.
+func relayTokenID(n *waBinary.Node) uint32 {
+	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/694e8185d12493f7f3d5f09082e647da8b0f91ec/wacore/src/voip_control/relay_parse.rs#L293-L298
+	ag := n.AttrGetter()
+	if v, err := strconv.ParseUint(ag.OptionalString("token_id"), 10, 32); err == nil {
+		return uint32(v)
+	}
+	if v, err := strconv.ParseUint(ag.OptionalString("xtoken_id"), 10, 32); err == nil {
+		return uint32(v)
+	}
+	return 0
+}
+
 const maxRelayTokens = 64
 
 func parseIndexedTokens(node *waBinary.Node, tag string) [][]byte {
@@ -1795,7 +1823,7 @@ func parseRelayData(node *waBinary.Node) *relayData {
 		ep := relayEndpoint{
 			relayID:     attrUint(child, "relay_id"),
 			relayName:   child.AttrGetter().String("relay_name"),
-			tokenID:     attrUint(child, "token_id"),
+			tokenID:     relayTokenID(child),
 			authTokenID: attrUint(child, "auth_token_id"),
 			isFNA:       child.AttrGetter().String("is_fna") == "1",
 			addresses: []relayAddress{{

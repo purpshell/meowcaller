@@ -34,6 +34,22 @@ All notable changes to meowcaller, tracked per module. Format loosely follows
   the lost update on the previous source, and the full race suite passes.
   Live provider ordering remains unverified.
 
+### engine/group-video — `implemented`
+
+- `StartVideo` in a group video call now turns the camera on directly: the
+  sender opens ungated and `<video state=1 dec=H264>` goes to the call. It used
+  to run the 1:1 upgrade handshake (`state=11`), which no group participant
+  answers, so outbound video stayed gated for the rest of the call. An audio
+  group call refuses `StartVideo`. Ported from whatsapp-rust #2221.
+
+### relay/tokens — `implemented`
+
+- A `<te2>` relay endpoint that names its token with `xtoken_id` (a
+  cross-region relay) now uses that token, in the 1:1 offer ack and in a
+  group update. It was read as token 0, which belongs to another relay, so the
+  allocate was refused with 452. A valid `token_id` still wins. Ported from
+  whatsapp-rust #1912 and #2220.
+
 ### signaling/video — `implemented`
 
 - A 1:1 video `<offer>` now advertises `screen_width="0" screen_height="0"`,
