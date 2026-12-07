@@ -1,21 +1,25 @@
 package meowcaller
 
 import (
+	"net"
+
 	"github.com/polymorfa/hypermeow/types"
 	"github.com/purpshell/meowcaller/diag"
 	"github.com/rs/zerolog"
 )
 
-// Option configures optional aspects of the client: the diagnostic logger, the
-// diagnostics recorder and the inbound offer gate. The zero configuration logs
-// nothing and engages every offer.
+// Option configures optional aspects of the client: the diagnostic logger,
+// the diagnostics recorder, the media socket and the inbound offer gate. The
+// zero configuration logs nothing, binds host UDP sockets and engages every
+// offer.
 type Option func(*config)
 
 type config struct {
 	log  zerolog.Logger
 	diag *diag.Recorder
 
-	offerGate func(IncomingOffer) bool
+	offerGate       func(IncomingOffer) bool
+	mediaPacketConn func(relayAddr *net.UDPAddr) (net.PacketConn, error)
 }
 
 func resolveConfig(opts []Option) config {
@@ -40,6 +44,15 @@ func WithLogger(l zerolog.Logger) Option {
 // diag emit is a no-op at zero cost.
 func WithDiagnostics(rec *diag.Recorder) Option {
 	return func(c *config) { c.diag = rec }
+}
+
+// WithMediaPacketConn makes every relay media connection run over the datagram
+// socket fn returns instead of a host UDP socket, so media can leave through the
+// same exit as signalling (a SOCKS5 UDP association, for example). fn is called
+// once per relay connection with the relay's address; the call closes the socket
+// when its media stops.
+func WithMediaPacketConn(fn func(relayAddr *net.UDPAddr) (net.PacketConn, error)) Option {
+	return func(c *config) { c.mediaPacketConn = fn }
 }
 
 // IncomingOffer is what an offer gate is told about an inbound call before the
