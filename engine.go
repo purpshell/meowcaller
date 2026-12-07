@@ -594,6 +594,16 @@ func (e *engine) onOffer(ev *events.CallOffer) {
 		e.c.log.Warn().Err(groupErr).Str("call_id", ev.CallID).Msg("parse inbound group offer failed")
 		return
 	}
+	if gate := e.c.offerGate; gate != nil {
+		offer := IncomingOffer{
+			CallID: ev.CallID, From: ev.From, Creator: ev.CallCreator,
+			Group: isGroup, Video: signaling.OfferHasVideo(ev.Data),
+		}
+		if !gate(offer) {
+			e.c.log.Debug().Str("call_id", ev.CallID).Msg("offer refused by the offer gate; not engaging")
+			return
+		}
+	}
 	if isGroup {
 		e.onGroupOffer(ev, groupCallUpdateFromSignaling(*groupSnapshot))
 		return
@@ -1238,6 +1248,11 @@ func (e *engine) onCallAck(ack *waBinary.Node) {
 		callID := ""
 		if en := findChild(ack, "error"); en != nil {
 			callID = en.AttrGetter().String("call-id")
+		}
+		if ackType := ack.AttrGetter().OptionalString("type"); ackType != "" && ackType != "offer" {
+			e.c.log.Warn().Str("call_id", callID).Str("error_code", errCode).Str("ack_type", ackType).
+				Msg("server error ack on a call stanza; keeping the call")
+			return
 		}
 		e.c.log.Warn().Str("call_id", callID).Str("error_code", errCode).Msg("call rejected by server")
 		e.finishCall(callID, "server:"+errCode)

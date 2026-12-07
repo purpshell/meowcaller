@@ -18,6 +18,36 @@ All notable changes to meowcaller, tracked per module. Format loosely follows
   Carries over the idea of #19 (@Herrie82), whose float64 twiddles changed
   the output.
 
+### relay/transport — `implemented`
+
+- `WithMediaPacketConn` (client) and `relay.WithPacketConn` let the caller
+  supply the datagram socket each relay media connection runs over, for
+  example a SOCKS5 UDP association, so media can leave through the same exit
+  as signalling. Without it a host UDP socket is bound as before. A factory
+  that returns no socket and no error fails the connect. whatsapp-rust has the
+  same hook (#1849). Carries over #44 (@viktorvillalobos).
+
+### engine/ack — `implemented`
+
+- A server error ack ends a 1:1 call only when it acks our `<offer>` (or has
+  no `type`). An error ack on an `<accept>` or any other call stanza is logged
+  and the call kept. Before, any error ack ended the call, so a coexistence
+  account whose accept was acked with `error="500"` dropped a call the caller
+  already saw as connected. WA Web hands the ack's `type` to its engine;
+  whatsapp-rust fails a call only on an offer ack error. Carries over #50
+  (@sanjuniperodee) without its 6 s audio guard.
+
+### engine/offer — `implemented`
+
+- `WithOfferGate` lets the caller decide, per inbound offer, whether the
+  library engages. A refused offer is not decrypted, gets no `<preaccept>`,
+  starts no media and does not reach `OnIncomingCall`. The gate sees an
+  `IncomingOffer` (call id, sender, creator, group, video).
+- `Client.HookError` reports whether the raw call hook installed into the
+  wrapped whatsmeow client, so a caller can treat calls as unavailable after a
+  whatsmeow update breaks it.
+- Carries over #46 (@viktorvillalobos).
+
 ### engine/offer — `implemented`
 
 - An `<offer>` the server replays from the offline queue 30 s or more after it
