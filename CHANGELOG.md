@@ -7,6 +7,15 @@ All notable changes to meowcaller, tracked per module. Format loosely follows
 
 ## [Unreleased]
 
+### engine/offer — `implemented`
+
+- An `<offer>` the server replays from the offline queue 30 s or more after it
+  was sent (the `<call>` wrapper's `e` attribute) is no longer preaccepted or
+  rung. WA Web rings an offer only while `e` is under 30 s
+  (`WAWebVoipIncomingOfferRoute.isFreshIncomingOffer`). Before, a reconnect
+  could ring a call that had ended minutes ago and race its queued terminate
+  (#26, part 4).
+
 ### call-link/waiting-room — `implemented`
 
 - A pending call-link join sends its waiting-room heartbeat every 10 s, WA
