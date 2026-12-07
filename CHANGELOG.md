@@ -23,6 +23,51 @@ All notable changes to meowcaller, tracked per module. Format loosely follows
   among them.
 - `<reject>` carries `count="0"`, as WA Web sends it.
 
+### relay — `implemented`
+
+- The relay media DataChannel is now unordered with no retransmissions, the
+  options WA Web uses (`WAWebVoipRelayConnectionUtils`: `ordered: false`,
+  `maxRetransmits: 0`). It was reliable and ordered, so one lost packet held
+  back every later one until it was retransmitted. `datachannel.Dial` never
+  applies the channel type to a pre-negotiated channel, so the SCTP stream is
+  configured directly.
+- Audio RTP that arrives after a newer packet of the same stream, or twice, is
+  dropped before decoding. With unordered delivery a late packet would run the
+  decoder backwards and reset the playout buffer. A packet more than 256
+  sequence numbers behind is taken as a restarted stream, not dropped.
+
+### rtp/h264 — `implemented`
+
+- Video RTP behind a sequence gap is held for up to 100 ms (at most 128
+  packets) so a reordered packet can fill the gap before the access unit
+  assembler sees it. Before, any gap dropped video until the next keyframe and
+  asked the peer for one, and the unordered DataChannel makes reordering more
+  common. A gap still open after the hold is taken as loss, as before. Late
+  and duplicate packets are dropped; a jump of 1000 or more ahead, or more
+  than 256 behind, is a restarted stream. The hold length follows
+  whatsapp-rust `fec_receive.rs` (`HOLD_MS`, a local policy there, not a
+  verified WA value). Held packets are given up on the next video packet, not
+  by a timer.
+
+### engine/mute — `implemented`
+
+- An incoming 1:1 call now sends `<accept>` as soon as `Answer` is called.
+  Before, the callee held the accept until the caller's first `<mute_v2>`, so
+  it never accepted a call from a caller that sends none, such as
+  whatsapp-rust. The Barback end-to-end test
+  `TestDirectCallCalleeAcceptReachesCaller` covers a caller that sends
+  `mute_v2` and one that never does.
+- An outgoing 1:1 call announces its microphone state with `<mute_v2>` once
+  the callee has preaccepted and its media is flowing.
+- Added `Call.SetMuted` and `Call.IsMuted`. A muted call sends silence instead of
+  the Player's audio and announces the new state to the peer.
+
+### e2e/barback — `implemented`
+
+- Added an opt-in end-to-end harness in its own module (`e2e/`). It pairs two
+  linked devices against a Barback binary named by `BARBACK_BIN` and places a
+  1:1 call that must carry audio both ways.
+
 ### media/group-runtime — `KAT-verified`
 
 - Hardened live group-call teardown by closing and detaching audio endpoints,
