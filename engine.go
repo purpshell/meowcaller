@@ -45,6 +45,10 @@ type engine struct {
 	pendingLinkEnded       map[string]uint64
 	pendingLinkClosed      uint64
 	pendingLinkJoinSeq     uint64
+
+	// waitingRoomHeartbeatInterval, when set, replaces the package constant of the
+	// same name; tests use it to run the heartbeat fast.
+	waitingRoomHeartbeatInterval time.Duration
 }
 
 // engineCall is the engine's per-call state: the public Call handle plus the inputs
