@@ -605,22 +605,49 @@ func (e *engine) startWaitingRoomHeartbeat(callID string) {
 	m.waitingRoomCancel = cancel
 	creator := m.creator
 	e.mu.Unlock()
+	interval := e.waitingRoomHeartbeatInterval
+	if interval <= 0 {
+		interval = waitingRoomHeartbeatInterval
+	}
 	go func() {
-		ticker := time.NewTicker(15 * time.Second)
+		// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/694e8185d12493f7f3d5f09082e647da8b0f91ec/src/client/voip.rs#L2020-L2085
+		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
+		failures := 0
 		for {
 			select {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
 				node := signaling.BuildWaitingRoomHeartbeat(callID, creator, e.nextCallNodeID())
-				if err := e.transmitCallNode(ctx, node); err != nil && ctx.Err() == nil {
-					e.c.log.Debug().Err(err).Str("call_id", callID).Msg("waiting-room heartbeat failed")
+				err := e.transmitCallNode(ctx, node)
+				if ctx.Err() != nil {
+					return
+				}
+				if err == nil {
+					failures = 0
+					continue
+				}
+				failures++
+				e.c.log.Warn().Err(err).Str("call_id", callID).Int("consecutive_failures", failures).
+					Msg("waiting-room heartbeat failed")
+				if failures >= waitingRoomHeartbeatMaxFailures {
+					e.finishCall(callID, "waiting_room_heartbeat_failed")
+					return
 				}
 			}
 		}
 	}()
 }
+
+const (
+	// waitingRoomHeartbeatInterval is WA Web's heartbeat_interval_s default
+	// (WAWebABPropsConfigs, bundle 1057172481: heartbeat_interval_s [1430, "int", 10]).
+	waitingRoomHeartbeatInterval = 10 * time.Second
+	// waitingRoomHeartbeatMaxFailures consecutive send failures end the pending
+	// join instead of leaving it waiting with no heartbeat reaching the server.
+	waitingRoomHeartbeatMaxFailures = 3
+)
 
 func valueOrZero(value *uint32) uint32 {
 	// Source of truth: https://github.com/purpshell/meowcaller/blob/36d54857c74e45ccb08f6444a32d2afa13f20be9/datasheets/group-video-reactions.md#L44-L56

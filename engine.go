@@ -38,6 +38,10 @@ type engine struct {
 	sendCallNode    func(context.Context, waBinary.Node) error
 	requestCallNode func(context.Context, waBinary.Node, string) (*waBinary.Node, error)
 	rawCallHookErr  error
+
+	// waitingRoomHeartbeatInterval, when set, replaces the package constant of the
+	// same name; tests use it to run the heartbeat fast.
+	waitingRoomHeartbeatInterval time.Duration
 }
 
 // engineCall is the engine's per-call state: the public Call handle plus the inputs
