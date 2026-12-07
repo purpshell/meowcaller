@@ -7,6 +7,32 @@ All notable changes to meowcaller, tracked per module. Format loosely follows
 
 ## [Unreleased]
 
+### relay — `implemented`
+
+- The relay media DataChannel is now unordered with no retransmissions, the
+  options WA Web uses (`WAWebVoipRelayConnectionUtils`: `ordered: false`,
+  `maxRetransmits: 0`). It was reliable and ordered, so one lost packet held
+  back every later one until it was retransmitted. `datachannel.Dial` never
+  applies the channel type to a pre-negotiated channel, so the SCTP stream is
+  configured directly.
+- Audio RTP that arrives after a newer packet of the same stream, or twice, is
+  dropped before decoding. With unordered delivery a late packet would run the
+  decoder backwards and reset the playout buffer. A packet more than 256
+  sequence numbers behind is taken as a restarted stream, not dropped.
+
+### rtp/h264 — `implemented`
+
+- Video RTP behind a sequence gap is held for up to 100 ms (at most 128
+  packets) so a reordered packet can fill the gap before the access unit
+  assembler sees it. Before, any gap dropped video until the next keyframe and
+  asked the peer for one, and the unordered DataChannel makes reordering more
+  common. A gap still open after the hold is taken as loss, as before. Late
+  and duplicate packets are dropped; a jump of 1000 or more ahead, or more
+  than 256 behind, is a restarted stream. The hold length follows
+  whatsapp-rust `fec_receive.rs` (`HOLD_MS`, a local policy there, not a
+  verified WA value). Held packets are given up on the next video packet, not
+  by a timer.
+
 ### engine/mute — `implemented`
 
 - An incoming 1:1 call now sends `<accept>` as soon as `Answer` is called.
