@@ -20,6 +20,19 @@ All notable changes to meowcaller, tracked per module. Format loosely follows
   decoder backwards and reset the playout buffer. A packet more than 256
   sequence numbers behind is taken as a restarted stream, not dropped.
 
+### rtp/h264 — `implemented`
+
+- Video RTP behind a sequence gap is held for up to 100 ms (at most 128
+  packets) so a reordered packet can fill the gap before the access unit
+  assembler sees it. Before, any gap dropped video until the next keyframe and
+  asked the peer for one, and the unordered DataChannel makes reordering more
+  common. A gap still open after the hold is taken as loss, as before. Late
+  and duplicate packets are dropped; a jump of 1000 or more ahead, or more
+  than 256 behind, is a restarted stream. The hold length follows
+  whatsapp-rust `fec_receive.rs` (`HOLD_MS`, a local policy there, not a
+  verified WA value). Held packets are given up on the next video packet, not
+  by a timer.
+
 ### media/group-runtime — `KAT-verified`
 
 - Hardened live group-call teardown by closing and detaching audio endpoints,

@@ -34,7 +34,7 @@ const (
 )
 
 type videoReceiveState struct {
-	assembler   rtp.H264AccessUnitAssembler
+	assembler   rtp.H264ReorderingAssembler
 	orientation int
 }
 
@@ -821,7 +821,7 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 				if _, active := activeReceivers[receiver]; active {
 					continue
 				}
-				state.assembler = rtp.H264AccessUnitAssembler{}
+				state.assembler = rtp.H264ReorderingAssembler{}
 				delete(lastVideoPLI, receiver.videoSSRC)
 				delete(videoReceiveStates, receiver)
 			}
@@ -1013,7 +1013,8 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 				})
 			}
 			videoWirePacket++
-			frame, complete, recoveryNeeded := videoState.assembler.Push(
+			frames, recoveryNeeded := videoState.assembler.Push(
+				time.Now(),
 				vh.SequenceNumber,
 				vh.Marker,
 				media.Payload,
@@ -1027,7 +1028,7 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 					log.Warn().Err(feedbackErr).Uint32("ssrc", vh.Ssrc).Msg("failed to request video keyframe after RTP loss")
 				}
 			}
-			if complete {
+			for _, frame := range frames {
 				if videoWireFrame < videoWireFrameLimit {
 					e.c.diag.Emit("video_wire", map[string]any{
 						"event": "access_unit", "direction": "in", "call_id": callID,
