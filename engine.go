@@ -38,7 +38,8 @@ type engine struct {
 	requestCallNode func(context.Context, waBinary.Node, string) (*waBinary.Node, error)
 	rawCallHookErr  error
 
-	// waitingRoomHeartbeatInterval overrides waitingRoomHeartbeatInterval in tests.
+	// waitingRoomHeartbeatInterval, when set, replaces the package constant of the
+	// same name; tests use it to run the heartbeat fast.
 	waitingRoomHeartbeatInterval time.Duration
 }
 
