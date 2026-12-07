@@ -17,7 +17,8 @@ All notable changes to meowcaller, tracked per module. Format loosely follows
   configured directly.
 - Audio RTP that arrives after a newer packet of the same stream, or twice, is
   dropped before decoding. With unordered delivery a late packet would run the
-  decoder backwards and reset the playout buffer.
+  decoder backwards and reset the playout buffer. A packet more than 256
+  sequence numbers behind is taken as a restarted stream, not dropped.
 
 ### media/group-runtime — `KAT-verified`
 

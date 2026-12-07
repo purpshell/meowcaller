@@ -33,3 +33,18 @@ func TestLateAudioFilterHandlesSequenceWrap(t *testing.T) {
 		t.Fatal("seq 65535 after wrap to 0 not reported late")
 	}
 }
+
+// TestLateAudioFilterFollowsAStreamRestart is a sender that restarts its
+// sequence numbers on the same SSRC far behind the last one. That is a new
+// stream, not a late packet, and must not be dropped until it catches up.
+func TestLateAudioFilterFollowsAStreamRestart(t *testing.T) {
+	f := newLateAudioFilter()
+	f.accept(1, 30000)
+	if f.late(1, 1000) {
+		t.Fatal("a restarted stream far behind the last packet reported late")
+	}
+	f.accept(1, 1000)
+	if f.late(1, 1001) {
+		t.Fatal("the restarted stream's next packet reported late")
+	}
+}
