@@ -80,6 +80,11 @@ type engineCall struct {
 	// The initial <mute_v2> waits for both.
 	peerPreaccepted bool
 	mediaFlowing    bool
+	// The caller's first <mute_v2> when it arrived before Answer: from and
+	// call-creator, so a late Answer can send the deferred accept at once.
+	peerMuteSeen    bool
+	peerMuteFrom    types.JID
+	peerMuteCreator types.JID
 }
 
 // newEngine creates the engine for a Client.
@@ -687,10 +692,17 @@ func (e *engine) answer(c *Call) error {
 	}
 	e.mu.Lock()
 	m.acceptPending = true
+	muteSeen, muteFrom, muteCreator := m.peerMuteSeen, m.peerMuteFrom, m.peerMuteCreator
 	e.mu.Unlock()
 
 	c.setPhase(CallPhaseConnecting)
 	e.maybeStartMedia(c.id)
+	if muteSeen {
+		// The caller's first mute_v2 came while the call was still ringing and no
+		// later one may follow, so send the deferred accept now.
+		e.c.log.Info().Str("call_id", c.id).Msg("mute_v2 arrived before Answer; sending deferred accept")
+		e.sendAccept(c.id, muteFrom, muteCreator)
+	}
 	return nil
 }
 
@@ -713,8 +725,8 @@ func (e *engine) sendAccept(callID string, to, creator types.JID) {
 		Metadata:   waBinary.Attrs{"peer_abtest_bucket_id_list": "125208,94276"},
 		Video:      isVideo,
 	})
-	accept.Attrs["id"] = e.c.wa.DangerousInternals().GenerateRequestID()
-	if err := e.c.wa.DangerousInternals().SendNode(context.Background(), accept); err != nil {
+	accept.Attrs["id"] = e.nextCallNodeID()
+	if err := e.transmitCallNode(context.Background(), accept); err != nil {
 		e.c.log.Error().Err(err).Str("call_id", callID).Msg("send accept failed")
 		return
 	}
@@ -1156,9 +1168,18 @@ func (e *engine) onCallRaw(callNode *waBinary.Node) bool {
 		// The deferred <accept> fires on the FIRST mute_v2 only — it arrives right after
 		// the relaylatency/transport. Later mute_v2 nodes are in-call mute-state changes
 		// (e.g. 1→0) and must not re-run the accept path on an already-accepted call.
+		ringing := false
+		if current := e.lookup(callID); current != nil && current.call != nil {
+			ringing = current.call.State() == CallPhaseRinging
+		}
 		e.mu.Lock()
 		m := e.calls[callID]
 		pending := m != nil && m.acceptPending
+		if ringing && m != nil && !pending && !m.peerMuteSeen && !m.group && m.direction == CallDirectionIncoming {
+			m.peerMuteSeen = true
+			m.peerMuteFrom = callNode.AttrGetter().JID("from")
+			m.peerMuteCreator = mv.JID("call-creator")
+		}
 		e.mu.Unlock()
 		if m != nil && m.call != nil {
 			if fn := m.call.onMuteStateFn(); fn != nil {

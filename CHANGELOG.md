@@ -7,6 +7,15 @@ All notable changes to meowcaller, tracked per module. Format loosely follows
 
 ## [Unreleased]
 
+### engine/accept — `implemented`
+
+- A callee that answers after the caller's first `<mute_v2>` now sends its
+  `<accept>` from `Answer`. The engine keeps that first mute_v2 while the call
+  rings; before this, an answer that came after it (a person clicking answer
+  seconds later) never sent `<accept>` and the caller kept ringing. Reproduced
+  end to end with Barback (`TestDirectCallLateAnswerStillAccepts`) and covered
+  by `TestAnswerAfterFirstMuteV2SendsAccept`. Reported in #49 and #43.
+
 ### engine/mute — `implemented`
 
 - An outgoing 1:1 call now announces its microphone state with `<mute_v2>`

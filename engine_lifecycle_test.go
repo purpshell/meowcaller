@@ -691,3 +691,69 @@ func TestSetMutedDuringInitialAnnouncementLandsLast(t *testing.T) {
 		t.Fatalf("mute states on the wire = %v, want the muted state last", states)
 	}
 }
+
+func testEngineWithRingingIncomingCall() (*engine, *Call, *[]waBinary.Node) {
+	c := &Client{}
+	c.eng = newEngine(c)
+	call := &Call{eng: c.eng, id: "CID", peer: peerJID(), phase: CallPhaseRinging}
+	c.eng.calls["CID"] = &engineCall{
+		call:      call,
+		direction: CallDirectionIncoming,
+		from:      peerJID(),
+		creator:   creatorJID(),
+	}
+	var sent []waBinary.Node
+	c.eng.sendCallNode = func(_ context.Context, node waBinary.Node) error {
+		sent = append(sent, node)
+		return nil
+	}
+	return c.eng, call, &sent
+}
+
+func muteV2CallNode(state string) *waBinary.Node {
+	return &waBinary.Node{Tag: "call", Attrs: waBinary.Attrs{"from": peerJID(), "id": "M1"}, Content: []waBinary.Node{{
+		Tag: "mute_v2", Attrs: waBinary.Attrs{"call-id": "CID", "call-creator": creatorJID(), "mute-state": state},
+	}}}
+}
+
+func sentActions(sent []waBinary.Node) []string {
+	var tags []string
+	for _, node := range sent {
+		for _, child := range node.GetChildren() {
+			tags = append(tags, child.Tag)
+		}
+	}
+	return tags
+}
+
+func TestAnswerAfterFirstMuteV2SendsAccept(t *testing.T) {
+	eng, call, sent := testEngineWithRingingIncomingCall()
+	eng.onCallRaw(muteV2CallNode("0"))
+	if len(*sent) != 0 {
+		t.Fatalf("ringing call sent %v on mute_v2", sentActions(*sent))
+	}
+	if err := call.Answer(); err != nil {
+		t.Fatalf("Answer: %v", err)
+	}
+	if got := sentActions(*sent); len(got) != 1 || got[0] != "accept" {
+		t.Fatalf("late Answer sent %v, want one accept", got)
+	}
+	eng.onCallRaw(muteV2CallNode("1"))
+	if got := sentActions(*sent); len(got) != 1 {
+		t.Fatalf("a later mute_v2 sent %v, want no second accept", got)
+	}
+}
+
+func TestAnswerBeforeFirstMuteV2WaitsForIt(t *testing.T) {
+	eng, call, sent := testEngineWithRingingIncomingCall()
+	if err := call.Answer(); err != nil {
+		t.Fatalf("Answer: %v", err)
+	}
+	if len(*sent) != 0 {
+		t.Fatalf("Answer sent %v before the caller's mute_v2", sentActions(*sent))
+	}
+	eng.onCallRaw(muteV2CallNode("0"))
+	if got := sentActions(*sent); len(got) != 1 || got[0] != "accept" {
+		t.Fatalf("first mute_v2 sent %v, want one accept", got)
+	}
+}
