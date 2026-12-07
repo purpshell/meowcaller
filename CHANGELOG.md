@@ -7,6 +7,13 @@ All notable changes to meowcaller, tracked per module. Format loosely follows
 
 ## [Unreleased]
 
+### signaling/video — `implemented`
+
+- A 1:1 video `<offer>` now advertises `screen_width="0" screen_height="0"`,
+  as WA Web's call engine emits it. The 1920x1080 it used to send is the group
+  shape; on a 1:1 offer the callee answered but never rendered the stream.
+  Group offers keep 1920x1080.
+
 ### media/group-runtime — `KAT-verified`
 
 - Hardened live group-call teardown by closing and detaching audio endpoints,
