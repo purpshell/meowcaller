@@ -18,7 +18,9 @@ All notable changes to meowcaller, tracked per module. Format loosely follows
 - When a callee device accepts or declines an outgoing 1:1 call, the caller now
   sends `<terminate reason="accepted_elsewhere">` or `"rejected_elsewhere"` to
   each other device the offer rang, one stanza per device, so they stop ringing
-  (#39).
+  (#39). An accept from a sender outside the rung devices' user (a phone-number
+  JID for a LID offer) dismisses none, since the answering device could be
+  among them.
 - `<reject>` carries `count="0"`, as WA Web sends it.
 
 ### media/group-runtime — `KAT-verified`

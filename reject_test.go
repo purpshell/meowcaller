@@ -127,3 +127,21 @@ func assertDismissed(t *testing.T, sent []waBinary.Node, reason string, want ...
 		}
 	}
 }
+
+// TestAcceptFromUnknownIdentityDismissesNoDevice is an accept whose sender is
+// not in the rung devices' user space (for example a phone-number JID for a LID
+// offer). The engine cannot tell which device answered, so it must not send
+// accepted_elsewhere to any of them: one of them may be the answering device.
+func TestAcceptFromUnknownIdentityDismissesNoDevice(t *testing.T) {
+	eng, _ := testEngineWithOutgoingCall()
+	eng.calls["CID"].rungDevices = []types.JID{peerDevice(0), peerDevice(3)}
+	sent := recordCallNodes(eng)
+	pn := types.JID{User: "15550001111", Server: types.DefaultUserServer, Device: 3}
+	eng.onAccept(&events.CallAccept{
+		BasicCallMeta: types.BasicCallMeta{From: pn, CallID: "CID", CallCreator: creatorJID()},
+		Data:          &waBinary.Node{Tag: "accept"},
+	})
+	if len(*sent) != 0 {
+		t.Fatalf("an accept from %v dismissed %d rung devices", pn, len(*sent))
+	}
+}

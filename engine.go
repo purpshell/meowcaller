@@ -1024,6 +1024,14 @@ func (e *engine) dismissOtherCalleeDevices(callID string, answerer types.JID, re
 	m.rungDevices = nil
 	creator := m.creator
 	e.mu.Unlock()
+	if reason == terminateReasonAcceptedElsewhere && !sharesUserWithAny(devices, answerer) {
+		// The accept names its sender in another identity space than the devices we
+		// rang (a phone-number JID for a LID offer), so the answering device cannot
+		// be told apart from its siblings, and dismissing them could end the call
+		// that was just accepted.
+		e.c.log.Debug().Str("call_id", callID).Str("from", answerer.String()).Msg("accept sender not among rung devices; not dismissing siblings")
+		return
+	}
 	for _, dev := range devices {
 		if dev.User == answerer.User && dev.Server == answerer.Server && dev.Device == answerer.Device {
 			continue
@@ -1038,6 +1046,16 @@ func (e *engine) dismissOtherCalleeDevices(callID string, answerer types.JID, re
 		}
 		e.c.log.Debug().Str("call_id", callID).Str("device", dev.String()).Str("reason", reason).Msg("dismissed callee device")
 	}
+}
+
+// sharesUserWithAny reports whether jid has the user and server of any device.
+func sharesUserWithAny(devices []types.JID, jid types.JID) bool {
+	for _, dev := range devices {
+		if dev.User == jid.User && dev.Server == jid.Server {
+			return true
+		}
+	}
+	return false
 }
 
 // rlProbe is one relay candidate from a relaylatency probe.
