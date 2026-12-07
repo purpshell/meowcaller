@@ -7,6 +7,20 @@ All notable changes to meowcaller, tracked per module. Format loosely follows
 
 ## [Unreleased]
 
+### engine/reject — `implemented`
+
+- A `<reject>` no longer ends every call. On an outgoing 1:1 call a `busy` or
+  `enc` reject speaks for one device and the callee's other devices keep
+  ringing. A reject on an inbound call comes from another device of this
+  account (for example the hosted `@hosted.lid` device on a coexistence number,
+  #35, or a sibling declining for itself, #47), so the caller's `<terminate>`
+  ends the call instead. A group participant's reject keeps the group call.
+- When a callee device accepts or declines an outgoing 1:1 call, the caller now
+  sends `<terminate reason="accepted_elsewhere">` or `"rejected_elsewhere"` to
+  each other device the offer rang, one stanza per device, so they stop ringing
+  (#39).
+- `<reject>` carries `count="0"`, as WA Web sends it.
+
 ### media/group-runtime — `KAT-verified`
 
 - Hardened live group-call teardown by closing and detaching audio endpoints,
