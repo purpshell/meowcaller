@@ -27,6 +27,11 @@ type Call struct {
 	peerAccepted              bool
 	acceptNotified            bool
 	onMuteState               func(muted bool)
+	localMuted                bool
+	muteAnnounced             bool
+	// muteSendMu orders this side's mute_v2 sends, so the initial announcement
+	// cannot overtake a later SetMuted on the wire.
+	muteSendMu                sync.Mutex
 	videoSink                 VideoSink
 	onVideoState              func(VideoState)
 	onVideoKeyframeRequest    func()
@@ -754,6 +759,37 @@ func (c *Call) OnMuteState(fn func(muted bool)) {
 	c.mu.Lock()
 	c.onMuteState = fn
 	c.mu.Unlock()
+}
+
+// SetMuted mutes or unmutes this side's microphone. While muted the call sends
+// silence instead of the Player's audio, and the new state is announced to the
+// peer with a mute_v2 stanza.
+func (c *Call) SetMuted(muted bool) error {
+	c.muteSendMu.Lock()
+	defer c.muteSendMu.Unlock()
+	c.mu.Lock()
+	c.localMuted = muted
+	c.mu.Unlock()
+	return c.eng.sendMuteState(c.id, muted)
+}
+
+// IsMuted reports whether this side's microphone is muted with SetMuted.
+func (c *Call) IsMuted() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.localMuted
+}
+
+// claimInitialMuteAnnouncement returns the current local mute state and true the
+// first time it is called for this call, false afterwards.
+func (c *Call) claimInitialMuteAnnouncement() (bool, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.muteAnnounced {
+		return c.localMuted, false
+	}
+	c.muteAnnounced = true
+	return c.localMuted, true
 }
 
 // onMuteStateFn returns the Call's remote mute-state callback under its lock.
