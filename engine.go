@@ -76,6 +76,10 @@ type engineCall struct {
 
 	// The callee <accept> is deferred until the caller's <mute_v2> arrives.
 	acceptPending bool
+	// An outgoing call's peer has preaccepted, and our first RTP has gone out.
+	// The initial <mute_v2> waits for both.
+	peerPreaccepted bool
+	mediaFlowing    bool
 }
 
 // newEngine creates the engine for a Client.
@@ -777,15 +781,20 @@ func (e *engine) sendMuteState(callID string, muted bool) error {
 	return nil
 }
 
-// announceInitialMuteState sends the caller's first <mute_v2> once its media is
-// flowing. A WhatsApp callee holds its <accept> until the caller's first mute_v2,
-// so an outgoing 1:1 call must announce its state or the callee never accepts.
+// announceInitialMuteState sends the caller's first <mute_v2> once the callee has
+// preaccepted and our media is flowing. A WhatsApp callee holds its <accept> until
+// the caller's first mute_v2, so an outgoing 1:1 call must announce its state or
+// the callee never accepts. Waiting for the preaccept makes sure the callee has
+// registered the offer before the mute_v2 reaches it.
 func (e *engine) announceInitialMuteState(callID string, call *Call) {
 	if call == nil {
 		return
 	}
-	m := e.lookup(callID)
-	if m == nil || m.group || m.direction != CallDirectionOutgoing {
+	e.mu.Lock()
+	m := e.calls[callID]
+	ready := m != nil && !m.group && m.direction == CallDirectionOutgoing && m.peerPreaccepted && m.mediaFlowing
+	e.mu.Unlock()
+	if !ready {
 		return
 	}
 	muted, first := call.claimInitialMuteAnnouncement()
@@ -795,6 +804,17 @@ func (e *engine) announceInitialMuteState(callID string, call *Call) {
 	if err := e.sendMuteState(callID, muted); err != nil {
 		e.c.log.Warn().Err(err).Str("call_id", callID).Msg("initial mute_v2 announcement failed")
 	}
+}
+
+// markMediaFlowing records that an outgoing call's first RTP went out and
+// announces the initial mute state when the peer has already preaccepted.
+func (e *engine) markMediaFlowing(callID string, call *Call) {
+	e.mu.Lock()
+	if m := e.calls[callID]; m != nil {
+		m.mediaFlowing = true
+	}
+	e.mu.Unlock()
+	e.announceInitialMuteState(callID, call)
 }
 
 // onRelay records relay data from a relaylatency/transport/ack stanza and starts media
@@ -884,13 +904,16 @@ func (e *engine) onPreAccept(ev *events.CallPreAccept) {
 	if m.call != nil && m.call.State() == CallPhaseCalling {
 		m.call.setPhase(CallPhaseRinging)
 	}
-	if device, ok := inviteDeviceCapability(ev.From, ev.Data); ok {
-		e.mu.Lock()
-		if current := e.calls[ev.CallID]; current != nil {
+	device, hasDevice := inviteDeviceCapability(ev.From, ev.Data)
+	e.mu.Lock()
+	if current := e.calls[ev.CallID]; current != nil {
+		if hasDevice {
 			current.invitePeerDevice = device
 		}
-		e.mu.Unlock()
+		current.peerPreaccepted = true
 	}
+	e.mu.Unlock()
+	e.announceInitialMuteState(ev.CallID, m.call)
 	e.c.log.Info().
 		Str("call_id", ev.CallID).
 		Str("from", ev.From.String()).

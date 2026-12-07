@@ -616,8 +616,13 @@ func TestOutgoingCallAnnouncesInitialMuteStateOnce(t *testing.T) {
 		sent = append(sent, node)
 		return nil
 	}
+	eng.markMediaFlowing(call.ID(), call)
+	if len(sent) != 0 {
+		t.Fatalf("announced mute state before the peer preaccepted: %d stanzas", len(sent))
+	}
+	eng.calls[call.ID()].peerPreaccepted = true
 	eng.announceInitialMuteState(call.ID(), call)
-	eng.announceInitialMuteState(call.ID(), call)
+	eng.markMediaFlowing(call.ID(), call)
 	if len(sent) != 1 {
 		t.Fatalf("sent %d stanzas, want exactly one initial mute_v2", len(sent))
 	}
@@ -629,6 +634,8 @@ func TestOutgoingCallAnnouncesInitialMuteStateOnce(t *testing.T) {
 func TestIncomingCallDoesNotAnnounceInitialMuteState(t *testing.T) {
 	eng, call := testEngineWithOutgoingCall()
 	eng.calls[call.ID()].direction = CallDirectionIncoming
+	eng.calls[call.ID()].peerPreaccepted = true
+	eng.calls[call.ID()].mediaFlowing = true
 	eng.sendCallNode = func(context.Context, waBinary.Node) error {
 		t.Fatal("incoming call announced an initial mute state")
 		return nil
