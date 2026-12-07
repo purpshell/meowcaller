@@ -7,6 +7,16 @@ All notable changes to meowcaller, tracked per module. Format loosely follows
 
 ## [Unreleased]
 
+### engine/ack — `implemented`
+
+- A server error ack ends a 1:1 call only when it acks our `<offer>` (or has
+  no `type`). An error ack on an `<accept>` or any other call stanza is logged
+  and the call kept. Before, any error ack ended the call, so a coexistence
+  account whose accept was acked with `error="500"` dropped a call the caller
+  already saw as connected. WA Web hands the ack's `type` to its engine;
+  whatsapp-rust fails a call only on an offer ack error. Carries over #50
+  (@sanjuniperodee) without its 6 s audio guard.
+
 ### engine/offer — `implemented`
 
 - An `<offer>` the server replays from the offline queue 30 s or more after it
