@@ -137,6 +137,15 @@ type engineCall struct {
 	// The initial <mute_v2> waits for both.
 	peerPreaccepted bool
 	mediaFlowing    bool
+
+	// The newest transaction whose group rekey request this device has claimed
+	// to answer.
+	groupRekeyClaimTxID uint32
+	hasGroupRekeyClaim  bool
+	// relayNudge wakes the media loop's relay refresh when a group update
+	// carries a relay allocation, so a relay migration is not left for the next
+	// keepalive tick.
+	relayNudge chan struct{}
 }
 
 // newEngine creates the engine for a Client.
@@ -759,7 +768,7 @@ func (e *engine) answer(c *Call) error {
 	}
 	if m.group {
 		// Source of truth: https://github.com/purpshell/meowcaller/blob/676ebee3eca513b5348fab36cae5c560cc791238/datasheets/voip-group-invite-accept.md#L26-L45
-		accept, err := signaling.BuildActiveGroupAccept(c.id, m.creator, e.nextCallNodeID())
+		accept, err := signaling.BuildActiveGroupAccept(c.id, m.creator, e.nextCallNodeID(), m.localVideo || m.remoteVideo)
 		if err != nil {
 			return err
 		}

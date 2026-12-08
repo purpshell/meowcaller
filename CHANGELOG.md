@@ -7,6 +7,61 @@ All notable changes to meowcaller, tracked per module. Format loosely follows
 
 ## [Unreleased]
 
+### signaling/group — `implemented`
+
+- `BuildActiveGroupAccept` takes a `video` flag, and answering a video group
+  invite sends the `<video>` child. An audio-only `<accept>` to a video group
+  offer gets the join terminated by the server about 0.4 s later. Breaking:
+  callers of `BuildActiveGroupAccept` pass the flag.
+
+### engine/group-relay — `implemented`
+
+- A group call follows its relay when an allocation no longer lists the relay
+  the media is connected to. A group call we start moves to a new relay
+  endpoint when the first participant joins; before, the allocation refresh
+  failed with "active relay missing from group allocation" every second and
+  the call lost its media. The media loop now dials the new endpoint with the
+  call's relay credentials, sends the consent ping, swaps the channel under
+  every sender and the receive loop, and sends the allocate for the new relay.
+  Video waits for a fresh IDR. A failed reconnect ends the media, which ends
+  the call and terminates the peer. A group update with a relay wakes the
+  refresh at once instead of on the next 1 s keepalive.
+
+### engine/group-rekey — `implemented`
+
+- A `group_update` that repeats the committed transaction is no longer dropped
+  whole. It fills in PIDs for connected devices the committed roster lacks
+  (never changing a held PID) and adopts a newer relay allocation. A call-link
+  join's `group_update` repeats the join ack's transaction this way, with the
+  PIDs, the relay and `rekey='1'`.
+- A rekey request is answered from the committed roster at that exact
+  transaction, at most once per transaction, and not when an epoch for it is
+  already installed. A join ack that asks for a rekey outside the waiting room
+  is answered too.
+
+### engine/lifecycle — `implemented`
+
+- When the media loop stops on its own (relay connect or receive failure, a
+  failed relay reconnect) rather than through a local hangup or a peer
+  terminate, the call now ends with reason `media_lost` and the peer is sent a
+  bare `<terminate>`. Before, the error was only logged: the call stayed open
+  locally with no media, and the peer sat on "Reconnecting" until its own
+  timeout.
+
+### engine/video — `implemented`
+
+- A peer's PLI/FIR now only asks the source for an IDR (`OnVideoKeyframeRequest`);
+  it no longer holds back our outbound deltas until the next IDR. iPhones send
+  PLIs several times a minute on a clean path, so each one froze our video for
+  up to a GOP. The IDR gate stays for local breaks (video start, resume after an
+  upgrade gate).
+- While the relay channel holds more than 15000 bytes not yet on the wire
+  (WhatsApp's `vid_rc.sctp_buffer_high_threshold_bytes`), each new video access
+  unit is dropped whole and video waits for the next IDR, which the source is
+  asked for. The channel is unordered with no retransmissions, so before this
+  the overflow dropped single packets and broke every frame until the next
+  keyframe. `RelayMediaChannel.BufferedAmount` exposes the backlog.
+
 ### mlow/encoder — `implemented` (output unchanged)
 
 - The FFT twiddles and the LPC DCT cosine tables are built once and reused

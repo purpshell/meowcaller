@@ -161,8 +161,11 @@ func BuildActiveGroupPreaccept(
 }
 
 // BuildActiveGroupAccept builds the immediate acceptance of an active-call invite.
-func BuildActiveGroupAccept(callID string, callCreator types.JID, requestID string) (waBinary.Node, error) {
+// A video invite must be accepted with video: the server ends an audio-only
+// join of a video call.
+func BuildActiveGroupAccept(callID string, callCreator types.JID, requestID string, video bool) (waBinary.Node, error) {
 	// Source of truth: https://github.com/purpshell/meowcaller/blob/676ebee3eca513b5348fab36cae5c560cc791238/datasheets/voip-group-invite-accept.md#L26-L45
+	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/5d8f97fe2d73f96d2e042769b432be56b6dc747b/wacore/src/stanza/group_call.rs#L232-L256
 	if callID == "" || callCreator.IsEmpty() || requestID == "" {
 		return waBinary.Node{}, fmt.Errorf("signaling: build active group accept: incomplete identity")
 	}
@@ -171,6 +174,7 @@ func BuildActiveGroupAccept(callID string, callCreator types.JID, requestID stri
 		To:          types.NewJID(callID, "call"),
 		CallCreator: callCreator,
 		AudioRates:  []string{"16000"},
+		Video:       video,
 	})
 	accept.Attrs["id"] = requestID
 	return accept, nil

@@ -192,3 +192,137 @@ func connectedRemoteParticipantPIDs(update groupCallUpdate, selfID string) []uin
 	}
 	return pids
 }
+
+// relayChannel is one open relay media channel.
+type relayChannel interface {
+	Send(packet []byte) (int, error)
+	Recv(buf []byte) (int, error)
+	BufferedAmount() uint64
+	Close() error
+}
+
+// relayLink is the media loop's relay channel. A group relay migration swaps
+// the channel underneath it while the senders and the receive loop keep going.
+type relayLink struct {
+	mu       sync.RWMutex
+	ch       relayChannel
+	endpoint *relayEndpoint
+	swaps    uint64
+	closed   bool
+}
+
+func newRelayLink(ch relayChannel, endpoint *relayEndpoint) *relayLink {
+	return &relayLink{ch: ch, endpoint: endpoint}
+}
+
+func (l *relayLink) current() (relayChannel, uint64) {
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	return l.ch, l.swaps
+}
+
+// replaced reports whether the channel taken at swaps has since been swapped
+// out while the link is still open.
+func (l *relayLink) replaced(swaps uint64) bool {
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	return !l.closed && l.swaps != swaps
+}
+
+// Send writes one packet to the current channel. A write that fails because
+// the channel was swapped out under it goes to the replacement.
+func (l *relayLink) Send(packet []byte) (int, error) {
+	ch, swaps := l.current()
+	n, err := ch.Send(packet)
+	if err != nil && l.replaced(swaps) {
+		ch, _ = l.current()
+		return ch.Send(packet)
+	}
+	return n, err
+}
+
+// Recv reads from the current channel, moving on to the replacement when the
+// channel it was reading from is swapped out.
+func (l *relayLink) Recv(buf []byte) (int, error) {
+	for {
+		ch, swaps := l.current()
+		n, err := ch.Recv(buf)
+		if err != nil && l.replaced(swaps) {
+			continue
+		}
+		return n, err
+	}
+}
+
+func (l *relayLink) BufferedAmount() uint64 {
+	ch, _ := l.current()
+	return ch.BufferedAmount()
+}
+
+// Endpoint is the relay endpoint the current channel is connected to.
+func (l *relayLink) Endpoint() *relayEndpoint {
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	return l.endpoint
+}
+
+// Close closes the current channel and ends the link: a reader sees the error
+// instead of waiting for a replacement.
+func (l *relayLink) Close() error {
+	l.mu.Lock()
+	l.closed = true
+	ch := l.ch
+	l.mu.Unlock()
+	return ch.Close()
+}
+
+// swap installs a replacement channel connected to endpoint and closes the one
+// it retires. It fails, leaving the replacement to the caller, once the link
+// has been closed.
+func (l *relayLink) swap(ch relayChannel, endpoint *relayEndpoint) error {
+	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/5d8f97fe2d73f96d2e042769b432be56b6dc747b/src/voip/transport/native.rs#L850-L864
+	l.mu.Lock()
+	if l.closed {
+		l.mu.Unlock()
+		return fmt.Errorf("meowcaller: relay link closed during migration")
+	}
+	retired := l.ch
+	l.ch = ch
+	l.endpoint = endpoint
+	l.swaps++
+	l.mu.Unlock()
+	_ = retired.Close()
+	return nil
+}
+
+// groupRelayMigrationTarget returns the endpoint a group call's media has to
+// move to when a new allocation no longer lists the relay it is connected to,
+// or nil when the current relay is still part of it.
+func groupRelayMigrationTarget(current *relayEndpoint, relayUpdate *groupCallRelay, inbound bool) (*relayEndpoint, error) {
+	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/5d8f97fe2d73f96d2e042769b432be56b6dc747b/wacore/src/voip/engine.rs#L1883-L1948
+	if relayUpdate == nil {
+		return nil, nil
+	}
+	if current != nil && len(current.addresses) > 0 {
+		for _, endpoint := range relayUpdate.Endpoints {
+			if endpoint.RelayName == current.relayName && endpoint.IsFNA == current.isFNA &&
+				endpoint.IPv4 == current.addresses[0].ipv4 && endpoint.Port == current.addresses[0].port {
+				return nil, nil
+			}
+		}
+	}
+	rd, err := groupRelayData(groupCallUpdate{Relay: relayUpdate}, inbound)
+	if err != nil {
+		return nil, err
+	}
+	target := *getMediaRelayEndpoint(rd, inbound)
+	return &target, nil
+}
+
+// forgetGroupAllocation makes the next ApplyWithSubscriptions send an allocate
+// whatever its relay transaction, as a fresh relay connection needs one.
+func (s *groupRelayAllocateState) forgetGroupAllocation() {
+	s.mu.Lock()
+	s.hasGroup = false
+	s.mu.Unlock()
+}
