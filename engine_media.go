@@ -17,6 +17,7 @@ import (
 	"github.com/purpshell/meowcaller/mlow"
 	"github.com/purpshell/meowcaller/relay"
 	"github.com/purpshell/meowcaller/rtp"
+	"github.com/purpshell/meowcaller/signaling"
 	"github.com/purpshell/meowcaller/srtp"
 	"github.com/purpshell/meowcaller/stun"
 	"github.com/rs/zerolog"
@@ -101,10 +102,40 @@ func (e *engine) maybeStartMedia(callID string) {
 	e.c.log.Info().Str("call_id", callID).Msg("starting media")
 	go func() {
 		defer clear(callKey)
-		if err := e.runMedia(mctx, callID, call, callKey, selfLID, peerLID, rd, inbound); err != nil {
+		err := e.runMedia(mctx, callID, call, callKey, selfLID, peerLID, rd, inbound)
+		if err != nil {
 			e.c.log.Warn().Err(err).Str("call_id", callID).Msg("media ended")
 		}
+		if mctx.Err() == nil {
+			e.terminateAfterMediaLoss(callID, m)
+		}
 	}()
+}
+
+// terminateAfterMediaLoss ends a call whose media loop stopped on its own (the
+// relay dropped, a send or reconnect failed) rather than through a local end. The
+// peer gets a bare <terminate> so it does not sit on "Reconnecting" until its own
+// timeout. Nothing is sent once the call has ended or been replaced.
+func (e *engine) terminateAfterMediaLoss(callID string, owner *engineCall) {
+	// Source of truth: whatsapp-rust WacoreVoipMediaBackend media task and CallRegistry::terminate_target_if_current (src/voip_control/wacore_backend.rs, wacore/src/voip_control/registry.rs), on top of 5d8f97fe2d73f96d2e042769b432be56b6dc747b; not upstream yet
+	e.mu.Lock()
+	m := e.calls[callID]
+	if m == nil || m != owner {
+		e.mu.Unlock()
+		return
+	}
+	to, creator := m.from, m.creator
+	e.mu.Unlock()
+	e.c.log.Warn().Str("call_id", callID).Msg("media lost, ending call and telling the peer")
+	e.finishCall(callID, "media_lost")
+	if to.IsEmpty() || creator.IsEmpty() {
+		return
+	}
+	term := signaling.BuildTerminate(&signaling.TerminateParams{CallID: callID, To: to, CallCreator: creator})
+	term.Attrs["id"] = e.nextCallNodeID()
+	if err := e.transmitCallNode(context.Background(), term); err != nil {
+		e.c.log.Warn().Err(err).Str("call_id", callID).Msg("send terminate after media loss failed")
+	}
 }
 
 // connectAndAllocate opens the relay DataChannel and sends the STUN allocate, returning

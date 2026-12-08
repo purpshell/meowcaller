@@ -3,6 +3,7 @@ package meowcaller
 import (
 	"context"
 	"errors"
+	"net"
 	"strconv"
 	"sync"
 	"testing"
@@ -759,5 +760,72 @@ func TestInboundMuteV2OnlyReportsMuteState(t *testing.T) {
 	}
 	if len(states) != 2 || states[0] || !states[1] {
 		t.Fatalf("mute states = %v, want [false true]", states)
+	}
+}
+
+func TestMediaLossEndsTheCallAndTerminatesThePeer(t *testing.T) {
+	eng, call := testEngineWithOutgoingCall()
+	eng.c.mediaPacketConn = func(*net.UDPAddr) (net.PacketConn, error) {
+		return nil, errors.New("relay unreachable")
+	}
+	sent := make(chan waBinary.Node, 4)
+	eng.sendCallNode = func(_ context.Context, node waBinary.Node) error {
+		sent <- node
+		return nil
+	}
+	ended := make(chan string, 1)
+	call.OnEnd(func(reason string) { ended <- reason })
+	m := eng.calls["CID"]
+	m.callKey = iota32()
+	m.selfLID = "111111111111111:0@lid"
+	m.peerLID = "222222222222222:0@lid"
+	m.relay = &relayData{
+		relayKeyASCII: []byte("key"),
+		relayTokens:   [][]byte{[]byte("token")},
+		endpoints: []relayEndpoint{{
+			relayName: "test", authTokenID: 1,
+			addresses: []relayAddress{{ipv4: "127.0.0.1", port: 3478}},
+		}},
+	}
+
+	eng.maybeStartMedia("CID")
+
+	select {
+	case node := <-sent:
+		if len(node.GetChildren()) == 0 || node.GetChildren()[0].Tag != "terminate" {
+			t.Fatalf("sent %q after media loss, want a terminate", node.Tag)
+		}
+		if node.Attrs["to"] != peerJID() {
+			t.Fatalf("terminate addressed to %v, want the peer", node.Attrs["to"])
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("no terminate after the media loop failed")
+	}
+	select {
+	case reason := <-ended:
+		if reason != "media_lost" {
+			t.Fatalf("end reason = %q, want media_lost", reason)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("call did not end after media loss")
+	}
+}
+
+func TestLocalHangupDoesNotSendAMediaLossTerminate(t *testing.T) {
+	eng, call := testEngineWithOutgoingCall()
+	var terminates int
+	eng.sendCallNode = func(_ context.Context, node waBinary.Node) error {
+		if len(node.GetChildren()) > 0 && node.GetChildren()[0].Tag == "terminate" {
+			terminates++
+		}
+		return nil
+	}
+	owner := eng.calls["CID"]
+	if err := eng.hangup(call); err != nil {
+		t.Fatalf("hangup: %v", err)
+	}
+	eng.terminateAfterMediaLoss("CID", owner)
+	if terminates != 1 {
+		t.Fatalf("sent %d terminates, want only the hangup's", terminates)
 	}
 }

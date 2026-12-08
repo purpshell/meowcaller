@@ -7,6 +7,15 @@ All notable changes to meowcaller, tracked per module. Format loosely follows
 
 ## [Unreleased]
 
+### engine/lifecycle — `implemented`
+
+- When the media loop stops on its own (relay connect or receive failure, a
+  failed relay reconnect) rather than through a local hangup or a peer
+  terminate, the call now ends with reason `media_lost` and the peer is sent a
+  bare `<terminate>`. Before, the error was only logged: the call stayed open
+  locally with no media, and the peer sat on "Reconnecting" until its own
+  timeout.
+
 ### engine/video — `implemented`
 
 - A peer's PLI/FIR now only asks the source for an IDR (`OnVideoKeyframeRequest`);
