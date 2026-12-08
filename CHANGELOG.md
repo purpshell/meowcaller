@@ -7,6 +7,13 @@ All notable changes to meowcaller, tracked per module. Format loosely follows
 
 ## [Unreleased]
 
+### signaling/group — `implemented`
+
+- `BuildActiveGroupAccept` takes a `video` flag, and answering a video group
+  invite sends the `<video>` child. An audio-only `<accept>` to a video group
+  offer gets the join terminated by the server about 0.4 s later. Breaking:
+  callers of `BuildActiveGroupAccept` pass the flag.
+
 ### engine/group-relay — `implemented`
 
 - A group call follows its relay when an allocation no longer lists the relay

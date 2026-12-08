@@ -367,3 +367,21 @@ func TestGroupRekeyIsClaimedOncePerCommittedTransaction(t *testing.T) {
 		t.Fatal("claimed a rekey for a transaction whose epoch is already installed")
 	}
 }
+
+func TestVideoGroupAnswerAcceptsWithVideo(t *testing.T) {
+	eng, call, _ := testGroupEngine("GROUP")
+	eng.calls["GROUP"].localVideo = true
+	eng.calls["GROUP"].remoteVideo = true
+	var sent waBinary.Node
+	eng.sendCallNode = func(_ context.Context, node waBinary.Node) error {
+		sent = node
+		return nil
+	}
+	if err := call.Answer(); err != nil {
+		t.Fatalf("Answer: %v", err)
+	}
+	accept := sent.GetChildren()[0]
+	if _, ok := accept.GetOptionalChildByTag("video"); !ok {
+		t.Fatal("a video group invite was accepted audio-only")
+	}
+}
