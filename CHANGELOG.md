@@ -7,6 +7,14 @@ All notable changes to meowcaller, tracked per module. Format loosely follows
 
 ## [Unreleased]
 
+### engine/video — `implemented`
+
+- A peer's PLI/FIR now only asks the source for an IDR (`OnVideoKeyframeRequest`);
+  it no longer holds back our outbound deltas until the next IDR. iPhones send
+  PLIs several times a minute on a clean path, so each one froze our video for
+  up to a GOP. The IDR gate stays for local breaks (video start, resume after an
+  upgrade gate).
+
 ### mlow/encoder — `implemented` (output unchanged)
 
 - The FFT twiddles and the LPC DCT cosine tables are built once and reused

@@ -658,6 +658,9 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 		ch: ch, ssrc: videoSelfSsrc, callID: callID, keyframeRequired: true,
 		log: log, diag: e.c.diag,
 	}
+	if call != nil {
+		vsender.requestIDR = call.requestVideoKeyframe
+	}
 	txAppDataPipe, err := NewMediaPipeline(callKey, selfLID, peerLID, appDataSelfSsrc, FrameSamples, WithLogger(log))
 	if err != nil {
 		return err
@@ -870,10 +873,7 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 			}
 			keyframe := rtp.RtcpRequestsKeyframe(plain, videoSelfSsrc)
 			if keyframe {
-				vsender.requestKeyframe()
-				if call != nil {
-					call.requestVideoKeyframe()
-				}
+				vsender.peerRequestedKeyframe()
 				log.Debug().Uint32("video_ssrc", videoSelfSsrc).Msg("peer requested a video keyframe")
 			}
 			if reportSsrc, ntpSeconds, ntpFraction, ok := rtp.ParseSenderReportTiming(plain); ok {
@@ -1301,6 +1301,7 @@ type videoSender struct {
 	active           bool
 	sendGated        bool
 	keyframeRequired bool
+	requestIDR       func()
 	log              zerolog.Logger
 	diag             *diag.Recorder
 }
@@ -1502,10 +1503,13 @@ func (vs *videoSender) disable() {
 	vs.mu.Unlock()
 }
 
-func (vs *videoSender) requestKeyframe() {
-	vs.mu.Lock()
-	vs.keyframeRequired = true
-	vs.mu.Unlock()
+// peerRequestedKeyframe passes a peer's PLI/FIR on to the source without gating
+// our own stream on it.
+func (vs *videoSender) peerRequestedKeyframe() {
+	// Source of truth: whatsapp-rust CallEngine::announce_peer_keyframe_request (wacore/src/voip/engine.rs), on top of 5d8f97fe2d73f96d2e042769b432be56b6dc747b; not upstream yet
+	if vs != nil && vs.requestIDR != nil {
+		vs.requestIDR()
+	}
 }
 
 // send fragments one Annex-B access unit into PT-97 RTP packets (marker on the last) and

@@ -223,3 +223,28 @@ func TestMediaSrtcpReceiverRekeysForAnsweringDevice(t *testing.T) {
 		t.Fatal("rekeyed SRTCP receiver rejected answering-device report")
 	}
 }
+
+func TestPeerKeyframeRequestAsksForIDRWithoutGatingDeltas(t *testing.T) {
+	pipe, err := NewMediaPipeline(iota32(), "111111111111111:0@lid", "222222222222222:0@lid", 0x55667788, FrameSamples)
+	if err != nil {
+		t.Fatalf("pipe: %v", err)
+	}
+	asked := 0
+	sender := &videoSender{
+		pipe: pipe, stream: rtp.NewVideoRtpStream(0x55667788, 4500),
+		active: true, keyframeRequired: true, requestIDR: func() { asked++ },
+	}
+	idr := []byte{0, 0, 0, 1, 0x65, 1, 2, 3}
+	delta := []byte{0, 0, 0, 1, 0x41, 1, 2, 3}
+	if packets := sender.protectAccessUnit(idr, 50*time.Millisecond); len(packets) == 0 {
+		t.Fatal("first IDR was not sent")
+	}
+
+	sender.peerRequestedKeyframe()
+	if asked != 1 {
+		t.Fatalf("source asked for %d IDRs, want 1", asked)
+	}
+	if packets := sender.protectAccessUnit(delta, 50*time.Millisecond); len(packets) == 0 {
+		t.Fatal("a peer PLI held back the delta that follows it")
+	}
+}
