@@ -180,6 +180,7 @@ func (e *engine) applyGroupUpdate(update groupCallUpdate) bool {
 		if call != nil {
 			call.setGroupState(groupCallStateFromUpdate(completed))
 		}
+		e.nudgeGroupRelay(update.CallID)
 		e.maybeStartMedia(update.CallID)
 		return true
 	}
@@ -237,8 +238,28 @@ func (e *engine) applyGroupUpdate(update groupCallUpdate) bool {
 		}
 		call.setGroupState(groupCallStateFromUpdate(stored))
 	}
+	if stored.Relay != nil {
+		e.nudgeGroupRelay(update.CallID)
+	}
 	e.maybeStartMedia(update.CallID)
 	return true
+}
+
+// nudgeGroupRelay wakes a running media loop's relay refresh.
+func (e *engine) nudgeGroupRelay(callID string) {
+	e.mu.Lock()
+	var nudge chan struct{}
+	if m := e.calls[callID]; m != nil {
+		nudge = m.relayNudge
+	}
+	e.mu.Unlock()
+	if nudge == nil {
+		return
+	}
+	select {
+	case nudge <- struct{}{}:
+	default:
+	}
 }
 
 // completeGroupSnapshot merges what an update at or below the committed

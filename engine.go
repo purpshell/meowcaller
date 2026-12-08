@@ -142,6 +142,10 @@ type engineCall struct {
 	// to answer.
 	groupRekeyClaimTxID uint32
 	hasGroupRekeyClaim  bool
+	// relayNudge wakes the media loop's relay refresh when a group update
+	// carries a relay allocation, so a relay migration is not left for the next
+	// keepalive tick.
+	relayNudge chan struct{}
 }
 
 // newEngine creates the engine for a Client.

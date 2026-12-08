@@ -155,26 +155,9 @@ func (e *engine) connectAndAllocate(ctx context.Context, rd *relayData, streamSs
 		"ipv4": ep.addresses[0].ipv4, "port": ep.addresses[0].port, "token_id": ep.tokenID,
 	})
 
-	type result struct {
-		ch  *relay.RelayMediaChannel
-		err error
-	}
-	done := make(chan result, 1)
-	go func() {
-		ch, err := relay.ConnectRelayMedia(addr, relay.WithLogger(log), relay.WithPacketConn(e.c.mediaPacketConn))
-		done <- result{ch, err}
-	}()
-	var ch *relay.RelayMediaChannel
-	select {
-	case r := <-done:
-		if r.err != nil {
-			return nil, nil, fmt.Errorf("relay connect: %w", r.err)
-		}
-		ch = r.ch
-	case <-time.After(12 * time.Second):
-		return nil, nil, fmt.Errorf("relay connect timed out (DTLS didn't complete)")
-	case <-ctx.Done():
-		return nil, nil, ctx.Err()
+	ch, err := e.dialRelay(ctx, addr)
+	if err != nil {
+		return nil, nil, err
 	}
 	log.Info().Str("relay_name", ep.relayName).Msg("relay DataChannel open")
 
@@ -210,6 +193,76 @@ func (e *engine) connectAndAllocate(ctx context.Context, rd *relayData, streamSs
 		"stream_ssrcs": streamSsrcs,
 	})
 	return ch, allocate, nil
+}
+
+// dialRelay opens the relay media DataChannel to addr, giving up after 12 s.
+func (e *engine) dialRelay(ctx context.Context, addr *net.UDPAddr) (*relay.RelayMediaChannel, error) {
+	type result struct {
+		ch  *relay.RelayMediaChannel
+		err error
+	}
+	done := make(chan result, 1)
+	go func() {
+		ch, err := relay.ConnectRelayMedia(addr, relay.WithLogger(e.c.log), relay.WithPacketConn(e.c.mediaPacketConn))
+		done <- result{ch, err}
+	}()
+	abandon := func() {
+		go func() {
+			if r := <-done; r.ch != nil {
+				r.ch.Close()
+			}
+		}()
+	}
+	select {
+	case r := <-done:
+		if r.err != nil {
+			return nil, fmt.Errorf("relay connect: %w", r.err)
+		}
+		return r.ch, nil
+	case <-time.After(12 * time.Second):
+		abandon()
+		return nil, fmt.Errorf("relay connect timed out (DTLS didn't complete)")
+	case <-ctx.Done():
+		abandon()
+		return nil, ctx.Err()
+	}
+}
+
+// migrateGroupRelay moves a group call's media to target: it dials the new
+// relay with the call's relay credentials, sends the consent ping, and swaps the
+// link over. The caller then sends the allocate for the new relay. Video waits
+// for a fresh IDR, as the peers lost whatever was in flight to the old relay.
+func (e *engine) migrateGroupRelay(ctx context.Context, callID string, link *relayLink, target *relayEndpoint) error {
+	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/5d8f97fe2d73f96d2e042769b432be56b6dc747b/src/voip/transport/native.rs#L850-L864
+	addr := &net.UDPAddr{IP: net.ParseIP(target.addresses[0].ipv4), Port: int(target.addresses[0].port)}
+	e.c.log.Info().
+		Str("call_id", callID).
+		Str("relay_name", target.relayName).
+		Str("addr", addr.String()).
+		Msg("group relay moved, reconnecting media")
+	ch, err := e.dialRelay(ctx, addr)
+	if err != nil {
+		return err
+	}
+	var ptx [12]byte
+	_, _ = rand.Read(ptx[:])
+	ping := stun.BuildWhatsappPing(ptx, e.c.log)
+	if _, err = ch.Send(ping[:]); err != nil {
+		ch.Close()
+		return fmt.Errorf("consent ping to new relay: %w", err)
+	}
+	if err = link.swap(ch, target); err != nil {
+		ch.Close()
+		return err
+	}
+	e.mu.Lock()
+	var vs *videoSender
+	if m := e.calls[callID]; m != nil {
+		vs = m.videoTx
+	}
+	e.mu.Unlock()
+	vs.relayReconnected()
+	return nil
 }
 
 // runMedia runs the per-frame media loop over the relay DataChannel: the Player's frames
@@ -251,11 +304,18 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 	if err != nil {
 		return err
 	}
-	ch, allocate, err := e.connectAndAllocate(ctx, rd, streamSsrcs, inbound)
+	relayCh, allocate, err := e.connectAndAllocate(ctx, rd, streamSsrcs, inbound)
 	if err != nil {
 		return err
 	}
+	ch := newRelayLink(relayCh, getMediaRelayEndpoint(rd, inbound))
 	defer ch.Close()
+	relayNudge := make(chan struct{}, 1)
+	e.mu.Lock()
+	if m := e.calls[callID]; m != nil {
+		m.relayNudge = relayNudge
+	}
+	e.mu.Unlock()
 	allocateState := newGroupRelayAllocateStateWithHBHFEC(
 		allocate,
 		rd.relayKeyASCII,
@@ -516,6 +576,7 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 			case <-ctx.Done():
 				return
 			case <-t.C:
+			case <-relayNudge:
 			}
 			var tx [12]byte
 			_, _ = rand.Read(tx[:])
@@ -537,9 +598,20 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 				}
 				e.mu.Unlock()
 				if update != nil && update.Relay != nil {
+					target, err := groupRelayMigrationTarget(ch.Endpoint(), update.Relay, inbound)
+					if err != nil {
+						log.Warn().Err(err).Str("call_id", callID).Msg("group relay allocation has no usable endpoint")
+					} else if target != nil {
+						if err = e.migrateGroupRelay(ctx, callID, ch, target); err != nil {
+							log.Warn().Err(err).Str("call_id", callID).Msg("group relay reconnect failed, ending media")
+							_ = ch.Close()
+							return
+						}
+						allocateState.forgetGroupAllocation()
+					}
 					var relayTx [12]byte
 					if _, err := rand.Read(relayTx[:]); err == nil {
-						endpoint := getMediaRelayEndpoint(rd, inbound)
+						endpoint := ch.Endpoint()
 						allocateSent, err = allocateState.ApplyWithSubscriptions(
 							endpoint,
 							update.Relay,
@@ -1526,6 +1598,21 @@ func (vs *videoSender) protectAccessUnitLocked(au []byte, duration time.Duration
 		vs.keyframeRequired = false
 	}
 	return packets
+}
+
+// relayReconnected holds video for a fresh IDR after the relay channel was
+// replaced, and asks the source for one.
+func (vs *videoSender) relayReconnected() {
+	if vs == nil {
+		return
+	}
+	vs.mu.Lock()
+	vs.keyframeRequired = true
+	live := vs.active && !vs.sendGated
+	vs.mu.Unlock()
+	if live && vs.requestIDR != nil {
+		vs.requestIDR()
+	}
 }
 
 func (vs *videoSender) enable(sendGated bool) {

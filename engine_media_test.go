@@ -305,3 +305,23 @@ func TestVideoSenderDropsWholeAccessUnitsWhileTheRelayIsCongested(t *testing.T) 
 		t.Fatalf("after the recovery IDR sent %d packets, want 4", ch.sent)
 	}
 }
+
+func TestVideoSenderWaitsForAnIDRAfterARelayReconnect(t *testing.T) {
+	pipe, err := NewMediaPipeline(iota32(), "111111111111111:0@lid", "222222222222222:0@lid", 0x55667788, FrameSamples)
+	if err != nil {
+		t.Fatalf("pipe: %v", err)
+	}
+	asked := 0
+	sender := &videoSender{
+		pipe: pipe, stream: rtp.NewVideoRtpStream(0x55667788, 4500),
+		active: true, requestIDR: func() { asked++ },
+	}
+	delta := []byte{0, 0, 0, 1, 0x41, 1, 2, 3}
+	sender.relayReconnected()
+	if asked != 1 {
+		t.Fatalf("source asked for %d IDRs after a reconnect, want 1", asked)
+	}
+	if packets := sender.protectAccessUnit(delta, 50*time.Millisecond); len(packets) != 0 {
+		t.Fatal("a delta went to the new relay before an IDR")
+	}
+}

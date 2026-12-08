@@ -7,6 +7,19 @@ All notable changes to meowcaller, tracked per module. Format loosely follows
 
 ## [Unreleased]
 
+### engine/group-relay — `implemented`
+
+- A group call follows its relay when an allocation no longer lists the relay
+  the media is connected to. A group call we start moves to a new relay
+  endpoint when the first participant joins; before, the allocation refresh
+  failed with "active relay missing from group allocation" every second and
+  the call lost its media. The media loop now dials the new endpoint with the
+  call's relay credentials, sends the consent ping, swaps the channel under
+  every sender and the receive loop, and sends the allocate for the new relay.
+  Video waits for a fresh IDR. A failed reconnect ends the media, which ends
+  the call and terminates the peer. A group update with a relay wakes the
+  refresh at once instead of on the next 1 s keepalive.
+
 ### engine/group-rekey — `implemented`
 
 - A `group_update` that repeats the committed transaction is no longer dropped
