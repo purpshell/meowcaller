@@ -455,6 +455,9 @@ func (e *engine) joinPublicCallLink(
 	e.mu.Unlock()
 	if result.Group != nil {
 		e.applyGroupUpdate(*result.Group)
+		if result.Group.RekeyRequested && !result.InWaitingRoom {
+			e.answerGroupRekey(ctx, result.CallID, result.Group.TransactionID)
+		}
 	}
 	if result.InWaitingRoom {
 		e.startWaitingRoomHeartbeat(result.CallID)

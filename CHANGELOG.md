@@ -7,6 +7,18 @@ All notable changes to meowcaller, tracked per module. Format loosely follows
 
 ## [Unreleased]
 
+### engine/group-rekey — `implemented`
+
+- A `group_update` that repeats the committed transaction is no longer dropped
+  whole. It fills in PIDs for connected devices the committed roster lacks
+  (never changing a held PID) and adopts a newer relay allocation. A call-link
+  join's `group_update` repeats the join ack's transaction this way, with the
+  PIDs, the relay and `rekey='1'`.
+- A rekey request is answered from the committed roster at that exact
+  transaction, at most once per transaction, and not when an epoch for it is
+  already installed. A join ack that asks for a rekey outside the waiting room
+  is answered too.
+
 ### engine/lifecycle — `implemented`
 
 - When the media loop stops on its own (relay connect or receive failure, a

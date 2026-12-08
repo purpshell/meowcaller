@@ -137,6 +137,11 @@ type engineCall struct {
 	// The initial <mute_v2> waits for both.
 	peerPreaccepted bool
 	mediaFlowing    bool
+
+	// The newest transaction whose group rekey request this device has claimed
+	// to answer.
+	groupRekeyClaimTxID uint32
+	hasGroupRekeyClaim  bool
 }
 
 // newEngine creates the engine for a Client.

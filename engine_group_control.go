@@ -28,10 +28,9 @@ func (e *engine) onUnknownCallEvent(node *waBinary.Node) {
 			return
 		}
 		update := groupCallUpdateFromSignaling(*parsed)
-		if e.applyGroupUpdate(update) && update.RekeyRequested {
-			if fanoutErr := e.distributeRequestedGroupEpoch(context.Background(), update); fanoutErr != nil {
-				e.c.log.Warn().Err(fanoutErr).Str("call_id", update.CallID).Msg("group rekey fanout failed")
-			}
+		e.applyGroupUpdate(update)
+		if update.RekeyRequested {
+			e.answerGroupRekey(context.Background(), update.CallID, update.TransactionID)
 		}
 	case "waiting_room_update":
 		room, parseErr := signaling.ParseWaitingRoomUpdate(&envelope.Action)
@@ -165,8 +164,24 @@ func (e *engine) applyGroupUpdate(update groupCallUpdate) bool {
 		return false
 	}
 	if m.groupUpdate != nil && update.TransactionID <= m.groupUpdate.TransactionID {
+		completed, ok := completeGroupSnapshot(*m.groupUpdate, update)
+		if !ok {
+			e.mu.Unlock()
+			return false
+		}
+		m.groupUpdate = &completed
+		call := m.call
 		e.mu.Unlock()
-		return false
+		e.c.log.Debug().
+			Str("call_id", update.CallID).
+			Uint32("transaction_id", update.TransactionID).
+			Bool("has_relay", completed.Relay != nil).
+			Msg("group update completed the committed roster")
+		if call != nil {
+			call.setGroupState(groupCallStateFromUpdate(completed))
+		}
+		e.maybeStartMedia(update.CallID)
+		return true
 	}
 	stored := cloneGroupCallUpdate(update)
 	receivers := m.groupReceivers
@@ -224,6 +239,114 @@ func (e *engine) applyGroupUpdate(update groupCallUpdate) bool {
 	}
 	e.maybeStartMedia(update.CallID)
 	return true
+}
+
+// completeGroupSnapshot merges what an update at or below the committed
+// transaction may still add: a newer relay allocation, and for the same
+// transaction the PIDs of connected devices the committed roster lacks. It never
+// replaces the roster. ok is false when nothing changed.
+func completeGroupSnapshot(current, update groupCallUpdate) (groupCallUpdate, bool) {
+	// Source of truth: whatsapp-rust GroupCallState::apply_update same-transaction branch (wacore/src/voip_control/group.rs), on top of 5d8f97fe2d73f96d2e042769b432be56b6dc747b; not upstream yet
+	completed := cloneGroupCallUpdate(current)
+	changed := false
+	if update.TransactionID == current.TransactionID {
+		changed = fillMissingGroupPIDs(&completed, update)
+	}
+	if update.Relay != nil && (current.Relay == nil || update.Relay.TransactionID > current.Relay.TransactionID) {
+		completed.Relay = cloneGroupCallUpdate(groupCallUpdate{Relay: update.Relay}).Relay
+		changed = true
+	}
+	return completed, changed
+}
+
+// fillMissingGroupPIDs copies PIDs from a same-transaction update onto connected
+// devices of current that have none. A PID current already holds is never reused.
+func fillMissingGroupPIDs(current *groupCallUpdate, update groupCallUpdate) bool {
+	// Source of truth: whatsapp-rust fill_missing_pids (wacore/src/voip_control/group.rs), on top of 5d8f97fe2d73f96d2e042769b432be56b6dc747b; not upstream yet
+	offered := make(map[types.JID]uint32)
+	for _, participant := range update.Participants {
+		if participant.State != "connected" {
+			continue
+		}
+		for _, device := range participant.Devices {
+			if device.HasPID {
+				offered[device.JID] = device.PID
+			}
+		}
+	}
+	held := make(map[uint32]struct{})
+	for _, participant := range current.Participants {
+		for _, device := range participant.Devices {
+			if device.HasPID {
+				held[device.PID] = struct{}{}
+			}
+		}
+	}
+	filled := false
+	for i := range current.Participants {
+		participant := &current.Participants[i]
+		if participant.State != "connected" {
+			continue
+		}
+		for j := range participant.Devices {
+			device := &participant.Devices[j]
+			if device.HasPID {
+				continue
+			}
+			pid, ok := offered[device.JID]
+			if !ok {
+				continue
+			}
+			if _, taken := held[pid]; taken {
+				continue
+			}
+			device.PID, device.HasPID = pid, true
+			held[pid] = struct{}{}
+			filled = true
+		}
+	}
+	return filled
+}
+
+// claimGroupRekey claims the epoch fan-out that answers a rekey requested at
+// transactionID and returns the committed roster to fan out to. It succeeds at
+// most once per transaction, only while the committed roster is at exactly that
+// transaction, and not when an epoch for it is already installed.
+func (e *engine) claimGroupRekey(callID string, transactionID uint32) (groupCallUpdate, bool) {
+	// Source of truth: whatsapp-rust CallRegistry::claim_group_rekey_if_current and group_snapshot_at_transaction_if_current (wacore/src/voip_control/registry.rs), on top of 5d8f97fe2d73f96d2e042769b432be56b6dc747b; not upstream yet
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	m := e.calls[callID]
+	if m == nil || !m.group || m.groupUpdate == nil || m.groupUpdate.TransactionID != transactionID {
+		return groupCallUpdate{}, false
+	}
+	if m.hasGroupEpoch && m.groupEpochTxID >= transactionID {
+		return groupCallUpdate{}, false
+	}
+	if m.hasGroupRekeyClaim && m.groupRekeyClaimTxID >= transactionID {
+		return groupCallUpdate{}, false
+	}
+	m.hasGroupRekeyClaim = true
+	m.groupRekeyClaimTxID = transactionID
+	return cloneGroupCallUpdate(*m.groupUpdate), true
+}
+
+// answerGroupRekey fans a fresh epoch out to the committed roster when a rekey
+// requested at transactionID has not been answered yet. A call-link join's
+// group_update repeats the join ack's transaction with rekey='1', so the request
+// is answered from the committed roster rather than only from a new one.
+func (e *engine) answerGroupRekey(ctx context.Context, callID string, transactionID uint32) {
+	roster, ok := e.claimGroupRekey(callID, transactionID)
+	if !ok {
+		e.c.log.Debug().
+			Str("call_id", callID).
+			Uint32("transaction_id", transactionID).
+			Msg("group rekey request already answered or stale")
+		return
+	}
+	if err := e.distributeRequestedGroupEpoch(ctx, roster); err != nil {
+		e.c.log.Warn().Err(err).Str("call_id", callID).Msg("group rekey fanout failed")
+	}
 }
 
 func (e *engine) ingestGroupEpoch(ctx context.Context, envelope *signaling.CallControlEnvelope) error {
