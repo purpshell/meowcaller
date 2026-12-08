@@ -14,6 +14,12 @@ All notable changes to meowcaller, tracked per module. Format loosely follows
   PLIs several times a minute on a clean path, so each one froze our video for
   up to a GOP. The IDR gate stays for local breaks (video start, resume after an
   upgrade gate).
+- While the relay channel holds more than 15000 bytes not yet on the wire
+  (WhatsApp's `vid_rc.sctp_buffer_high_threshold_bytes`), each new video access
+  unit is dropped whole and video waits for the next IDR, which the source is
+  asked for. The channel is unordered with no retransmissions, so before this
+  the overflow dropped single packets and broke every frame until the next
+  keyframe. `RelayMediaChannel.BufferedAmount` exposes the backlog.
 
 ### mlow/encoder — `implemented` (output unchanged)
 

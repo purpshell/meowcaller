@@ -1293,7 +1293,7 @@ type videoSender struct {
 	mu               sync.Mutex
 	pipe             *MediaPipeline
 	stream           *rtp.VideoRtpStream
-	ch               *relay.RelayMediaChannel
+	ch               videoPacketSender
 	ssrc             uint32
 	callID           string
 	frame            uint64
@@ -1305,6 +1305,17 @@ type videoSender struct {
 	log              zerolog.Logger
 	diag             *diag.Recorder
 }
+
+// videoPacketSender is the relay channel as the video sender uses it.
+type videoPacketSender interface {
+	Send(packet []byte) (int, error)
+	BufferedAmount() uint64
+}
+
+// videoCongestionBufferedBytes is the transport backlog past which an access unit
+// not yet started is dropped whole: WhatsApp's own
+// voip_settings.vid_rc.sctp_buffer_high_threshold_bytes.
+const videoCongestionBufferedBytes = 15000
 
 type mediaSrtcpSender struct {
 	mu      sync.Mutex
@@ -1513,25 +1524,49 @@ func (vs *videoSender) peerRequestedKeyframe() {
 }
 
 // send fragments one Annex-B access unit into PT-97 RTP packets (marker on the last) and
-// sends them to the relay.
+// sends them to the relay. While the relay channel is congested the access unit is
+// dropped whole and video waits for the next IDR, which the source is asked for.
 func (vs *videoSender) send(au []byte, duration time.Duration) {
 	if vs == nil || len(au) == 0 {
 		return
 	}
+	if vs.sendLocked(au, duration) {
+		vs.log.Debug().
+			Uint32("ssrc", vs.ssrc).
+			Int("access_unit_bytes", len(au)).
+			Msg("relay channel congested, dropped video access unit and asked for an IDR")
+		if vs.requestIDR != nil {
+			vs.requestIDR()
+		}
+	}
+}
+
+// sendLocked sends one access unit and reports whether a congestion drop needs a
+// fresh IDR from the source.
+func (vs *videoSender) sendLocked(au []byte, duration time.Duration) (askIDR bool) {
 	vs.mu.Lock()
 	defer vs.mu.Unlock()
 	if vs.ch == nil {
-		return
+		return false
+	}
+	if vs.ch.BufferedAmount() > videoCongestionBufferedBytes {
+		// Source of truth: whatsapp-rust shed_video_for_congestion (wacore/src/voip/driver.rs), on top of 5d8f97fe2d73f96d2e042769b432be56b6dc747b; not upstream yet
+		if !vs.active || vs.sendGated {
+			return false
+		}
+		askIDR = !vs.keyframeRequired || rtp.AUHasIDR(au)
+		vs.keyframeRequired = true
+		return askIDR
 	}
 	packets := vs.protectAccessUnitLocked(au, duration)
 	if len(packets) == 0 {
-		return
+		return false
 	}
 	sent := 0
 	wireBytes := 0
 	for _, pkt := range packets {
 		if _, err := vs.ch.Send(pkt); err != nil {
-			return
+			return false
 		}
 		sent++
 		wireBytes += len(pkt)
@@ -1556,6 +1591,7 @@ func (vs *videoSender) send(au []byte, duration time.Duration) {
 			Uint32("ssrc", vs.ssrc).
 			Msg("first video RTP sent to relay, outbound video flowing")
 	}
+	return false
 }
 
 // rmsFloat32 returns the root-mean-square level of a PCM frame, a cheap loudness

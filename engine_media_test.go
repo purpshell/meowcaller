@@ -248,3 +248,60 @@ func TestPeerKeyframeRequestAsksForIDRWithoutGatingDeltas(t *testing.T) {
 		t.Fatal("a peer PLI held back the delta that follows it")
 	}
 }
+
+type fakeVideoChannel struct {
+	buffered uint64
+	sent     int
+}
+
+func (c *fakeVideoChannel) Send(packet []byte) (int, error) {
+	c.sent++
+	return len(packet), nil
+}
+
+func (c *fakeVideoChannel) BufferedAmount() uint64 { return c.buffered }
+
+func TestVideoSenderDropsWholeAccessUnitsWhileTheRelayIsCongested(t *testing.T) {
+	pipe, err := NewMediaPipeline(iota32(), "111111111111111:0@lid", "222222222222222:0@lid", 0x55667788, FrameSamples)
+	if err != nil {
+		t.Fatalf("pipe: %v", err)
+	}
+	ch := &fakeVideoChannel{}
+	asked := 0
+	sender := &videoSender{
+		pipe: pipe, stream: rtp.NewVideoRtpStream(0x55667788, 4500), ch: ch,
+		active: true, keyframeRequired: true, requestIDR: func() { asked++ },
+	}
+	idr := []byte{0, 0, 0, 1, 0x65, 1, 2, 3}
+	delta := []byte{0, 0, 0, 1, 0x41, 1, 2, 3}
+	sender.send(idr, 50*time.Millisecond)
+	sender.send(delta, 50*time.Millisecond)
+	if ch.sent != 2 || asked != 0 {
+		t.Fatalf("uncongested: sent %d packets, asked %d IDRs; want 2 and 0", ch.sent, asked)
+	}
+
+	ch.buffered = videoCongestionBufferedBytes + 1
+	sender.send(delta, 50*time.Millisecond)
+	sender.send(delta, 50*time.Millisecond)
+	if ch.sent != 2 {
+		t.Fatalf("congested channel was handed %d more packets", ch.sent-2)
+	}
+	if asked != 1 {
+		t.Fatalf("congestion asked for %d IDRs, want 1", asked)
+	}
+	sender.send(idr, 50*time.Millisecond)
+	if ch.sent != 2 || asked != 2 {
+		t.Fatalf("an IDR dropped to congestion: sent %d, asked %d; want 2 and 2", ch.sent, asked)
+	}
+
+	ch.buffered = 0
+	sender.send(delta, 50*time.Millisecond)
+	if ch.sent != 2 {
+		t.Fatal("a delta went out after a congestion drop, before an IDR")
+	}
+	sender.send(idr, 50*time.Millisecond)
+	sender.send(delta, 50*time.Millisecond)
+	if ch.sent != 4 {
+		t.Fatalf("after the recovery IDR sent %d packets, want 4", ch.sent)
+	}
+}
