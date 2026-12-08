@@ -267,7 +267,7 @@ func (e *engine) nudgeGroupRelay(callID string) {
 // transaction the PIDs of connected devices the committed roster lacks. It never
 // replaces the roster. ok is false when nothing changed.
 func completeGroupSnapshot(current, update groupCallUpdate) (groupCallUpdate, bool) {
-	// Source of truth: whatsapp-rust GroupCallState::apply_update same-transaction branch (wacore/src/voip_control/group.rs), on top of 5d8f97fe2d73f96d2e042769b432be56b6dc747b; not upstream yet
+	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/d3437534914af0dd56cfbb3148e2671389cdaaac/wacore/src/voip_control/group.rs#L152-L171
 	completed := cloneGroupCallUpdate(current)
 	changed := false
 	if update.TransactionID == current.TransactionID {
@@ -283,7 +283,7 @@ func completeGroupSnapshot(current, update groupCallUpdate) (groupCallUpdate, bo
 // fillMissingGroupPIDs copies PIDs from a same-transaction update onto connected
 // devices of current that have none. A PID current already holds is never reused.
 func fillMissingGroupPIDs(current *groupCallUpdate, update groupCallUpdate) bool {
-	// Source of truth: whatsapp-rust fill_missing_pids (wacore/src/voip_control/group.rs), on top of 5d8f97fe2d73f96d2e042769b432be56b6dc747b; not upstream yet
+	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/d3437534914af0dd56cfbb3148e2671389cdaaac/wacore/src/voip_control/group.rs#L567-L598
 	offered := make(map[types.JID]uint32)
 	for _, participant := range update.Participants {
 		if participant.State != "connected" {
@@ -334,7 +334,7 @@ func fillMissingGroupPIDs(current *groupCallUpdate, update groupCallUpdate) bool
 // most once per transaction, only while the committed roster is at exactly that
 // transaction, and not when an epoch for it is already installed.
 func (e *engine) claimGroupRekey(callID string, transactionID uint32) (groupCallUpdate, bool) {
-	// Source of truth: whatsapp-rust CallRegistry::claim_group_rekey_if_current and group_snapshot_at_transaction_if_current (wacore/src/voip_control/registry.rs), on top of 5d8f97fe2d73f96d2e042769b432be56b6dc747b; not upstream yet
+	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/d3437534914af0dd56cfbb3148e2671389cdaaac/wacore/src/voip_control/registry.rs#L1144-L1167
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	m := e.calls[callID]

@@ -115,7 +115,7 @@ func (c *RelayMediaChannel) Send(data []byte) (int, error) {
 // the wire. The media channel neither retransmits nor pushes back, so a send
 // rate above the link's shows up here first.
 func (c *RelayMediaChannel) BufferedAmount() uint64 {
-	// Source of truth: whatsapp-rust RelayTransport::send_backlog (wacore/src/voip_control/transport.rs), on top of 5d8f97fe2d73f96d2e042769b432be56b6dc747b; not upstream yet
+	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/d3437534914af0dd56cfbb3148e2671389cdaaac/wacore/src/voip_control/transport.rs#L131-L133
 	return c.dc.BufferedAmount()
 }
 

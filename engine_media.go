@@ -117,7 +117,7 @@ func (e *engine) maybeStartMedia(callID string) {
 // peer gets a bare <terminate> so it does not sit on "Reconnecting" until its own
 // timeout. Nothing is sent once the call has ended or been replaced.
 func (e *engine) terminateAfterMediaLoss(callID string, owner *engineCall) {
-	// Source of truth: whatsapp-rust WacoreVoipMediaBackend media task and CallRegistry::terminate_target_if_current (src/voip_control/wacore_backend.rs, wacore/src/voip_control/registry.rs), on top of 5d8f97fe2d73f96d2e042769b432be56b6dc747b; not upstream yet
+	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/d3437534914af0dd56cfbb3148e2671389cdaaac/src/voip_control/wacore_backend.rs#L436-L452 and https://github.com/oxidezap/whatsapp-rust/blob/d3437534914af0dd56cfbb3148e2671389cdaaac/wacore/src/voip_control/registry.rs#L3811-L3825
 	e.mu.Lock()
 	m := e.calls[callID]
 	if m == nil || m != owner {
@@ -1635,7 +1635,7 @@ func (vs *videoSender) disable() {
 // peerRequestedKeyframe passes a peer's PLI/FIR on to the source without gating
 // our own stream on it.
 func (vs *videoSender) peerRequestedKeyframe() {
-	// Source of truth: whatsapp-rust CallEngine::announce_peer_keyframe_request (wacore/src/voip/engine.rs), on top of 5d8f97fe2d73f96d2e042769b432be56b6dc747b; not upstream yet
+	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/d3437534914af0dd56cfbb3148e2671389cdaaac/wacore/src/voip/engine.rs#L2205-L2215
 	if vs != nil && vs.requestIDR != nil {
 		vs.requestIDR()
 	}
@@ -1668,7 +1668,7 @@ func (vs *videoSender) sendLocked(au []byte, duration time.Duration) (askIDR boo
 		return false
 	}
 	if vs.ch.BufferedAmount() > videoCongestionBufferedBytes {
-		// Source of truth: whatsapp-rust shed_video_for_congestion (wacore/src/voip/driver.rs), on top of 5d8f97fe2d73f96d2e042769b432be56b6dc747b; not upstream yet
+		// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/d3437534914af0dd56cfbb3148e2671389cdaaac/wacore/src/voip/driver.rs#L586-L604
 		if !vs.active || vs.sendGated {
 			return false
 		}
