@@ -7,6 +7,17 @@ All notable changes to meowcaller, tracked per module. Format loosely follows
 
 ## [Unreleased]
 
+### engine/relaylatency — `implemented`
+
+- An inbound 1:1 call answers the caller's relaylatency with one entry for the
+  relay its own media joins (the `getMediaRelayEndpoint` choice, with the
+  offer's `c2r_rtt` or 40 ms), once per call; a failed send is retried on the
+  caller's next round. It used to echo the caller's entries back, reporting the
+  caller's relays as the callee's own: when the caller sat on a relay the callee
+  did not join, the call connected with no audio. Group calls keep the echo.
+- A cross-region entry (`xlatency`) is read as such and echoed as `xlatency`
+  (`RelayLatencyParams.CrossRegion`); it used to go back as a 0 ms `latency`.
+
 ### signaling/group — `implemented`
 
 - `BuildActiveGroupAccept` takes a `video` flag, and answering a video group
