@@ -267,9 +267,14 @@ func (l *relayLink) Endpoint() *relayEndpoint {
 }
 
 // Close closes the current channel and ends the link: a reader sees the error
-// instead of waiting for a replacement.
+// instead of waiting for a replacement. A second Close does nothing.
 func (l *relayLink) Close() error {
+	// Source of truth: https://github.com/purpshell/meowcaller/blob/59cb69003f2b08f104786cb2d36c94f59e792eaa/engine_group_relay.go#L271-L277
 	l.mu.Lock()
+	if l.closed {
+		l.mu.Unlock()
+		return nil
+	}
 	l.closed = true
 	ch := l.ch
 	l.mu.Unlock()

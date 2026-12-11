@@ -7,6 +7,14 @@ All notable changes to meowcaller, tracked per module. Format loosely follows
 
 ## [Unreleased]
 
+### engine/relay-close — `implemented`
+
+- A call's relay connection closes as soon as the call's media context ends
+  (`closeRelayWhenDone`), not only when `runMedia` returns: a receive blocked
+  on a relay that went quiet after the peer hung up no longer holds the
+  connection open. `relayLink.Close` is idempotent, so the group relay
+  migration's own close and the release never close the channel twice.
+
 ### engine/relaylatency — `implemented`
 
 - An inbound 1:1 call answers the caller's relaylatency with one entry for the
