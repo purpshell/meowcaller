@@ -68,6 +68,31 @@ func offerQueuedTooLong(callNode *waBinary.Node) bool {
 	return err == nil && queued >= staleOfferQueueTime && queued < maxPlausibleOfferQueueTime
 }
 
+// finishRingingCallOnEndedNotice ends a ringing inbound 1:1 call whose <accept> has
+// not gone out when an offer-shaped "call ended" notification arrives for it, and
+// reports whether it did.
+func (e *engine) finishRingingCallOnEndedNotice(ev *events.CallOffer) bool {
+	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/8896d130600a60dfae25a455e559e46c31358f24/src/handlers/call.rs#L175-L206
+	oag := ev.Data.AttrGetter()
+	if oag.OptionalString("is_call_ended") != "1" && oag.OptionalString("terminate_reason") == "" {
+		return false
+	}
+	e.mu.Lock()
+	ec, ok := e.calls[ev.CallID]
+	ringing := ok && ec.direction == CallDirectionIncoming && !ec.group && !ec.acceptSent
+	e.mu.Unlock()
+	if !ringing {
+		return false
+	}
+	reason := oag.OptionalString("terminate_reason")
+	if reason == "" {
+		reason = "ended"
+	}
+	e.c.log.Info().Str("call_id", ev.CallID).Str("reason", reason).Msg("ended notification for a known call; finishing it")
+	e.finishCall(ev.CallID, reason)
+	return true
+}
+
 // maxPlausibleOfferQueueTime is far beyond any offline-queue age (about 30 years);
 // anything at or above it is not read as a queue time.
 const maxPlausibleOfferQueueTime = 1_000_000_000
@@ -133,6 +158,10 @@ type engineCall struct {
 
 	// ownRelayLatencySent: our relaylatency answer for this inbound 1:1 call went out.
 	ownRelayLatencySent bool
+	// acceptInFlight / acceptSent: the callee <accept> of this inbound 1:1 call
+	// is being sent / went out.
+	acceptInFlight bool
+	acceptSent     bool
 	// rungDevices are the callee devices an outgoing 1:1 offer rang. The first
 	// accept or decline takes them to dismiss the others, once.
 	rungDevices []types.JID
@@ -595,6 +624,10 @@ func (e *engine) placeCall(ctx context.Context, target string, opts CallOptions)
 // OnIncomingCall listener. Only the <accept> is deferred to Answer.
 func (e *engine) onOffer(ev *events.CallOffer) {
 	// Source of truth: https://github.com/purpshell/meowcaller/blob/33854919e64bdd4b053054ac9764d8fc63027b57/datasheets/voip-group-invite-accept.md#L28-L40
+	if e.finishRingingCallOnEndedNotice(ev) {
+		e.takeStaleOffer(ev.CallID)
+		return
+	}
 	// An offer replayed from the offline queue after the caller stopped ringing
 	// cannot be answered; WA Web does not ring it either.
 	if e.takeStaleOffer(ev.CallID) {
@@ -782,8 +815,12 @@ func (e *engine) answer(c *Call) error {
 		e.maybeStartMedia(c.id)
 		return nil
 	}
-	if err := e.sendAccept(c.id); err != nil {
+	sent, err := e.sendAccept(c.id)
+	if err != nil {
 		return err
+	}
+	if !sent || c.State() == CallPhaseEnded {
+		return nil
 	}
 	c.setPhase(CallPhaseConnecting)
 	e.maybeStartMedia(c.id)
@@ -792,13 +829,24 @@ func (e *engine) answer(c *Call) error {
 
 // sendAccept sends the callee <accept> for a 1:1 call, in the WA-Web format (metadata +
 // single rate — the peer keeps the call alive with this; capability+both-rates fails).
-func (e *engine) sendAccept(callID string) error {
+// It reports false, nil when the accept already went out, and an error while another
+// send of it is in flight.
+func (e *engine) sendAccept(callID string) (bool, error) {
 	e.mu.Lock()
 	m := e.calls[callID]
 	if m == nil {
 		e.mu.Unlock()
-		return fmt.Errorf("meowcaller: unknown call %s", callID)
+		return false, fmt.Errorf("meowcaller: unknown call %s", callID)
 	}
+	if m.acceptSent {
+		e.mu.Unlock()
+		return false, nil
+	}
+	if m.acceptInFlight {
+		e.mu.Unlock()
+		return false, fmt.Errorf("meowcaller: accept already in flight for call %s", callID)
+	}
+	m.acceptInFlight = true
 	to, creator := m.from, m.creator
 	isVideo := m.localVideo || m.remoteVideo
 	e.mu.Unlock()
@@ -810,11 +858,18 @@ func (e *engine) sendAccept(callID string) error {
 		Video:      isVideo,
 	})
 	accept.Attrs["id"] = e.nextCallNodeID()
-	if err := e.transmitCallNode(context.Background(), accept); err != nil {
-		return fmt.Errorf("meowcaller: send accept: %w", err)
+	err := e.transmitCallNode(context.Background(), accept)
+	e.mu.Lock()
+	if cur := e.calls[callID]; cur != nil {
+		cur.acceptInFlight = false
+		cur.acceptSent = err == nil
+	}
+	e.mu.Unlock()
+	if err != nil {
+		return false, fmt.Errorf("meowcaller: send accept: %w", err)
 	}
 	e.c.log.Info().Str("call_id", callID).Bool("video", isVideo).Msg("accepted")
-	return nil
+	return true, nil
 }
 
 // reject declines an inbound call.

@@ -7,6 +7,20 @@ All notable changes to meowcaller, tracked per module. Format loosely follows
 
 ## [Unreleased]
 
+### engine/ended-notification — `implemented`
+
+- An offer-shaped "call ended" notification (`is_call_ended="1"` or a
+  `terminate_reason`, e.g. accepted_elsewhere) for a known inbound 1:1 call
+  whose `<accept>` has not gone out now ends it with that reason (default
+  "ended"), so a call answered or declined on another device stops ringing. It
+  runs before the stale-offer filter and the offer gate, which would swallow
+  it; outbound, group and accepted calls keep the old ignore.
+- `sendAccept` sends at most once per call: a second Answer after the accept
+  went out sends nothing, one during the send gets an error (it used to send
+  again, re-entering without bound). An ended notification during the send
+  still ends the call, and `setPhase` never leaves Ended, so Answer cannot move
+  a call that ended meanwhile back to Connecting.
+
 ### engine/relay-close — `implemented`
 
 - A call's relay connection closes as soon as the call's media context ends
