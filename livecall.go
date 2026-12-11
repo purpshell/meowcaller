@@ -789,9 +789,10 @@ func (c *Call) onMuteStateFn() func(bool) {
 }
 
 // setPhase advances the call's phase and fires OnStateChange (used by the engine).
+// Ended is final.
 func (c *Call) setPhase(next CallPhase) {
 	c.mu.Lock()
-	if c.phase == next {
+	if c.phase == next || c.phase == CallPhaseEnded {
 		c.mu.Unlock()
 		return
 	}

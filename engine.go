@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"net"
 	"reflect"
 	"strconv"
 	"strings"
@@ -65,6 +66,31 @@ func offerQueuedTooLong(callNode *waBinary.Node) bool {
 	// queuedMs. A value shaped like a Unix timestamp would contradict that, so it never
 	// marks an offer stale.
 	return err == nil && queued >= staleOfferQueueTime && queued < maxPlausibleOfferQueueTime
+}
+
+// finishRingingCallOnEndedNotice ends a ringing inbound 1:1 call whose <accept> has
+// not gone out when an offer-shaped "call ended" notification arrives for it, and
+// reports whether it did.
+func (e *engine) finishRingingCallOnEndedNotice(ev *events.CallOffer) bool {
+	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/8896d130600a60dfae25a455e559e46c31358f24/src/handlers/call.rs#L175-L206
+	oag := ev.Data.AttrGetter()
+	if oag.OptionalString("is_call_ended") != "1" && oag.OptionalString("terminate_reason") == "" {
+		return false
+	}
+	e.mu.Lock()
+	ec, ok := e.calls[ev.CallID]
+	ringing := ok && ec.direction == CallDirectionIncoming && !ec.group && !ec.acceptSent
+	e.mu.Unlock()
+	if !ringing {
+		return false
+	}
+	reason := oag.OptionalString("terminate_reason")
+	if reason == "" {
+		reason = "ended"
+	}
+	e.c.log.Info().Str("call_id", ev.CallID).Str("reason", reason).Msg("ended notification for a known call; finishing it")
+	e.finishCall(ev.CallID, reason)
+	return true
 }
 
 // maxPlausibleOfferQueueTime is far beyond any offline-queue age (about 30 years);
@@ -130,6 +156,12 @@ type engineCall struct {
 	inviteSelfDevice  groupCallDevice
 	invitePeerDevice  groupCallDevice
 
+	// ownRelayLatencySent: our relaylatency answer for this inbound 1:1 call went out.
+	ownRelayLatencySent bool
+	// acceptInFlight / acceptSent: the callee <accept> of this inbound 1:1 call
+	// is being sent / went out.
+	acceptInFlight bool
+	acceptSent     bool
 	// rungDevices are the callee devices an outgoing 1:1 offer rang. The first
 	// accept or decline takes them to dismiss the others, once.
 	rungDevices []types.JID
@@ -592,6 +624,10 @@ func (e *engine) placeCall(ctx context.Context, target string, opts CallOptions)
 // OnIncomingCall listener. Only the <accept> is deferred to Answer.
 func (e *engine) onOffer(ev *events.CallOffer) {
 	// Source of truth: https://github.com/purpshell/meowcaller/blob/33854919e64bdd4b053054ac9764d8fc63027b57/datasheets/voip-group-invite-accept.md#L28-L40
+	if e.finishRingingCallOnEndedNotice(ev) {
+		e.takeStaleOffer(ev.CallID)
+		return
+	}
 	// An offer replayed from the offline queue after the caller stopped ringing
 	// cannot be answered; WA Web does not ring it either.
 	if e.takeStaleOffer(ev.CallID) {
@@ -779,8 +815,12 @@ func (e *engine) answer(c *Call) error {
 		e.maybeStartMedia(c.id)
 		return nil
 	}
-	if err := e.sendAccept(c.id); err != nil {
+	sent, err := e.sendAccept(c.id)
+	if err != nil {
 		return err
+	}
+	if !sent || c.State() == CallPhaseEnded {
+		return nil
 	}
 	c.setPhase(CallPhaseConnecting)
 	e.maybeStartMedia(c.id)
@@ -789,13 +829,24 @@ func (e *engine) answer(c *Call) error {
 
 // sendAccept sends the callee <accept> for a 1:1 call, in the WA-Web format (metadata +
 // single rate — the peer keeps the call alive with this; capability+both-rates fails).
-func (e *engine) sendAccept(callID string) error {
+// It reports false, nil when the accept already went out, and an error while another
+// send of it is in flight.
+func (e *engine) sendAccept(callID string) (bool, error) {
 	e.mu.Lock()
 	m := e.calls[callID]
 	if m == nil {
 		e.mu.Unlock()
-		return fmt.Errorf("meowcaller: unknown call %s", callID)
+		return false, fmt.Errorf("meowcaller: unknown call %s", callID)
 	}
+	if m.acceptSent {
+		e.mu.Unlock()
+		return false, nil
+	}
+	if m.acceptInFlight {
+		e.mu.Unlock()
+		return false, fmt.Errorf("meowcaller: accept already in flight for call %s", callID)
+	}
+	m.acceptInFlight = true
 	to, creator := m.from, m.creator
 	isVideo := m.localVideo || m.remoteVideo
 	e.mu.Unlock()
@@ -807,11 +858,18 @@ func (e *engine) sendAccept(callID string) error {
 		Video:      isVideo,
 	})
 	accept.Attrs["id"] = e.nextCallNodeID()
-	if err := e.transmitCallNode(context.Background(), accept); err != nil {
-		return fmt.Errorf("meowcaller: send accept: %w", err)
+	err := e.transmitCallNode(context.Background(), accept)
+	e.mu.Lock()
+	if cur := e.calls[callID]; cur != nil {
+		cur.acceptInFlight = false
+		cur.acceptSent = err == nil
+	}
+	e.mu.Unlock()
+	if err != nil {
+		return false, fmt.Errorf("meowcaller: send accept: %w", err)
 	}
 	e.c.log.Info().Str("call_id", callID).Bool("video", isVideo).Msg("accepted")
-	return nil
+	return true, nil
 }
 
 // reject declines an inbound call.
@@ -949,7 +1007,8 @@ func (e *engine) onRelay(callID string, data *waBinary.Node) {
 }
 
 // onRelayLatency answers the caller's relaylatency probes (the callee's half of the
-// relay election). It does not send the accept; Answer does.
+// relay election): a 1:1 call reports the relay its own media joins, a group call
+// echoes the probes. It does not send the accept; Answer does.
 func (e *engine) onRelayLatency(ev *events.CallRelayLatency) {
 	m := e.lookup(ev.CallID)
 	if m == nil || m.direction != CallDirectionIncoming {
@@ -966,11 +1025,19 @@ func (e *engine) onRelayLatency(ev *events.CallRelayLatency) {
 			continue
 		}
 		ag := te.AttrGetter()
-		probes = append(probes, rlProbe{
-			latency:   decodeLatency(ag.String("latency")),
+		probe := rlProbe{
+			latency:   decodeLatency(ag.OptionalString("latency")),
 			relayName: ag.String("relay_name"),
 			addr:      nodeBytes(te),
-		})
+		}
+		// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/8896d130600a60dfae25a455e559e46c31358f24/wacore/src/types/relay_latency.rs#L4-L10
+		if x := ag.OptionalString("xlatency"); ag.OptionalString("latency") == "" && x != "" {
+			probe.latency, probe.crossRegion = decodeLatency(x), true
+		}
+		probes = append(probes, probe)
+	}
+	if e.answerWithOwnRelay(ev) {
+		return
 	}
 	for _, p := range probes {
 		resp := signaling.BuildRelayLatency(&signaling.RelayLatencyParams{
@@ -980,9 +1047,10 @@ func (e *engine) onRelayLatency(ev *events.CallRelayLatency) {
 			LatencyMs:    p.latency,
 			RelayName:    p.relayName,
 			AddressBytes: p.addr,
+			CrossRegion:  p.crossRegion,
 		})
-		resp.Attrs["id"] = e.c.wa.GenerateMessageID()
-		if err := e.c.wa.DangerousInternals().SendNode(context.Background(), resp); err != nil {
+		resp.Attrs["id"] = e.nextCallNodeID()
+		if err := e.transmitCallNode(context.Background(), resp); err != nil {
 			e.c.log.Error().Err(err).Str("call_id", ev.CallID).Msg("send relaylatency failed")
 			return
 		}
@@ -1221,9 +1289,10 @@ func sharesUserWithAny(devices []types.JID, jid types.JID) bool {
 
 // rlProbe is one relay candidate from a relaylatency probe.
 type rlProbe struct {
-	latency   uint32
-	relayName string
-	addr      []byte
+	latency     uint32
+	crossRegion bool
+	relayName   string
+	addr        []byte
 }
 
 // applyVoipSettingsCodec finds the <voip_settings> blob under node (an inbound
@@ -1744,6 +1813,10 @@ type relayEndpoint struct {
 	authTokenID uint32
 	isFNA       bool
 	addresses   []relayAddress
+	// c2rRTTMs is the offer's client-to-relay round trip (c2r_rtt, 0 when absent);
+	// crossRegion marks a relay that signs with xtoken_id.
+	c2rRTTMs    uint32
+	crossRegion bool
 }
 
 type relayData struct {
@@ -1869,6 +1942,109 @@ func parseIndexedTokens(node *waBinary.Node, tag string) [][]byte {
 	return tokens
 }
 
+// isCrossRegionEndpoint reports whether a te2 signs with xtoken_id: it has no
+// valid token_id but a valid xtoken_id (the same rule relayTokenID applies).
+func isCrossRegionEndpoint(n *waBinary.Node) bool {
+	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/694e8185d12493f7f3d5f09082e647da8b0f91ec/wacore/src/voip_control/relay_parse.rs#L293-L298
+	ag := n.AttrGetter()
+	if _, err := strconv.ParseUint(ag.OptionalString("token_id"), 10, 32); err == nil {
+		return false
+	}
+	_, err := strconv.ParseUint(ag.OptionalString("xtoken_id"), 10, 32)
+	return err == nil
+}
+
+// defaultOwnRelayLatencyMs is reported when the offer gives no c2r_rtt for the
+// relay, as whatsapp-rust does for its caller-side relaylatency.
+const defaultOwnRelayLatencyMs = 40
+
+// ownRelayLatencyEntry is what an inbound 1:1 call reports in its relaylatency
+// answer: the relay its media joins, never the caller's own relays.
+type ownRelayLatencyEntry struct {
+	relayName   string
+	latencyMs   uint32
+	crossRegion bool
+	address     []byte // 6-byte IPv4 te2 endpoint
+}
+
+// ownRelayLatency picks the relay an inbound call's media joins (the same
+// getMediaRelayEndpoint rule maybeStartMedia uses) and describes it; ok is false
+// when there is no such relay or it has no IPv4 address.
+func ownRelayLatency(rd *relayData) (entry ownRelayLatencyEntry, ok bool) {
+	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/8896d130600a60dfae25a455e559e46c31358f24/src/voip/facade.rs#L2569-L2603 (caller side, applied to the callee)
+	if rd == nil {
+		return ownRelayLatencyEntry{}, false
+	}
+	ep := getMediaRelayEndpoint(rd, true)
+	if ep == nil || len(ep.addresses) == 0 {
+		return ownRelayLatencyEntry{}, false
+	}
+	ip := net.ParseIP(ep.addresses[0].ipv4).To4()
+	if ip == nil {
+		return ownRelayLatencyEntry{}, false
+	}
+	address := binary.BigEndian.AppendUint16(append([]byte(nil), ip...), ep.addresses[0].port)
+	latency := ep.c2rRTTMs
+	if latency == 0 {
+		latency = defaultOwnRelayLatencyMs
+	}
+	return ownRelayLatencyEntry{
+		relayName:   ep.relayName,
+		latencyMs:   latency,
+		crossRegion: ep.crossRegion,
+		address:     address,
+	}, true
+}
+
+// answerWithOwnRelay answers an inbound 1:1 call's first caller relaylatency with
+// one relaylatency for the relay our media joins; a failed send is retried on the
+// caller's next round. handled is false for a group call, which keeps the echo.
+func (e *engine) answerWithOwnRelay(ev *events.CallRelayLatency) (handled bool) {
+	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/8896d130600a60dfae25a455e559e46c31358f24/src/voip/facade.rs#L2569-L2603 (caller side, applied to the callee)
+	e.mu.Lock()
+	m := e.calls[ev.CallID]
+	if m != nil && m.group {
+		e.mu.Unlock()
+		return false
+	}
+	if m == nil || m.direction != CallDirectionIncoming || m.ownRelayLatencySent || m.relay == nil {
+		e.mu.Unlock()
+		return true
+	}
+	entry, ok := ownRelayLatency(m.relay)
+	if ok {
+		m.ownRelayLatencySent = true
+	}
+	e.mu.Unlock()
+	if !ok {
+		e.c.log.Debug().Str("call_id", ev.CallID).Msg("no relay of our own to report")
+		return true
+	}
+	resp := signaling.BuildRelayLatency(&signaling.RelayLatencyParams{
+		CallID:       ev.CallID,
+		To:           ev.From,
+		CallCreator:  ev.CallCreator,
+		LatencyMs:    entry.latencyMs,
+		RelayName:    entry.relayName,
+		AddressBytes: entry.address,
+		CrossRegion:  entry.crossRegion,
+	})
+	resp.Attrs["id"] = e.nextCallNodeID()
+	if err := e.transmitCallNode(context.Background(), resp); err != nil {
+		e.c.log.Error().Err(err).Str("call_id", ev.CallID).Msg("send own relaylatency failed")
+		e.mu.Lock()
+		if cur := e.calls[ev.CallID]; cur != nil {
+			cur.ownRelayLatencySent = false
+		}
+		e.mu.Unlock()
+		return true
+	}
+	e.c.log.Info().Str("call_id", ev.CallID).Str("relay_name", entry.relayName).
+		Uint32("latency_ms", entry.latencyMs).Bool("cross_region", entry.crossRegion).
+		Msg("answered the caller's relay timings with our own relay")
+	return true
+}
+
 // parseRelayData ports parse_relay_data: <key>, indexed <token>, and te2 endpoints.
 func parseRelayData(node *waBinary.Node) *relayData {
 	rd := &relayData{}
@@ -1898,6 +2074,8 @@ func parseRelayData(node *waBinary.Node) *relayData {
 			tokenID:     relayTokenID(child),
 			authTokenID: attrUint(child, "auth_token_id"),
 			isFNA:       child.AttrGetter().String("is_fna") == "1",
+			c2rRTTMs:    attrUint(child, "c2r_rtt"),
+			crossRegion: isCrossRegionEndpoint(child),
 			addresses: []relayAddress{{
 				ipv4: fmt.Sprintf("%d.%d.%d.%d", ab[0], ab[1], ab[2], ab[3]),
 				port: binary.BigEndian.Uint16(ab[4:6]),
