@@ -219,6 +219,30 @@ All notable changes to meowcaller, tracked per module. Format loosely follows
   linked devices against a Barback binary named by `BARBACK_BIN` and places a
   1:1 call that must carry audio both ways.
 
+### mlow/cc-tables — `KAT-verified`
+
+- Synchronize lazy table initialization for concurrent cold encoder starts.
+  A fresh-process race regression checks identical encoded frames and decoding;
+  the existing byte-exact codec vectors remain unchanged.
+
+### api/waiting-room-controls — `partial`
+
+- Host waiting-room controls now wait up to five seconds for the matching
+  provider acknowledgement. Provider refusals return an error; a missing or
+  unrelated acknowledgement returns an unknown outcome without automatic retry.
+  Focused and full race tests pass. Native paired-host moderation remains unverified.
+- Audio call links use the shipped `/voice/` URL path, and guest link parsing
+  accepts that path. This composes the URL correction also proposed in PR #41;
+  its separate group-update correction is composed below.
+
+### api/call-link-update-order — `partial`
+
+- Composed the equal-transaction join fix from PR #41. A join ACK no longer
+  installs its partial roster before the following group update can supply
+  device PIDs, relay details and the rekey request. The regression reproduces
+  the lost update on the previous source, and the full race suite passes.
+  Live provider ordering remains unverified.
+
 ### media/group-runtime — `KAT-verified`
 
 - Hardened live group-call teardown by closing and detaching audio endpoints,

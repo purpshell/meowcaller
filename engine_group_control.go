@@ -75,7 +75,10 @@ func (e *engine) applyWaitingRoomUpdate(room signaling.WaitingRoom) {
 		Users:         make([]WaitingRoomUser, len(room.Users)),
 	}
 	for i, user := range room.Users {
-		state.Users[i] = WaitingRoomUser{JID: user.JID, PN: user.PN, State: user.State}
+		state.Users[i] = WaitingRoomUser{
+			JID: user.JID, PN: user.PN, State: user.State,
+			Guest: user.IsGuest(), Name: user.Name,
+		}
 	}
 	e.mu.Lock()
 	m := e.calls[room.CallID]
@@ -178,7 +181,7 @@ func (e *engine) applyGroupUpdate(update groupCallUpdate) bool {
 			Bool("has_relay", completed.Relay != nil).
 			Msg("group update completed the committed roster")
 		if call != nil {
-			call.setGroupState(groupCallStateFromUpdate(completed))
+			call.setGroupStateCompleted(groupCallStateFromUpdate(completed))
 		}
 		e.nudgeGroupRelay(update.CallID)
 		e.maybeStartMedia(update.CallID)
