@@ -42,22 +42,34 @@ func BuildRaiseHand(callID string, to, creator types.JID, requestID string, rais
 	})
 }
 
-// ParseRaiseHand parses one raise/lower action.
+// ParseRaiseHand parses one raise/lower action from either <user_action action="raise_hand"><raise_hand .../></user_action>
+// or a standalone <raise_hand call-id="..." call-creator="..." raise-hand-state="0|1"/> node.
 func ParseRaiseHand(node *waBinary.Node) (bool, error) {
 	// Source of truth: https://github.com/purpshell/meowcaller/blob/36d54857c74e45ccb08f6444a32d2afa13f20be9/datasheets/group-video-reactions.md#L31-L43
-	if node == nil || node.Tag != "user_action" {
+	if node == nil {
 		return false, fmt.Errorf("signaling: parse raise hand: unexpected node")
 	}
 	attrs := node.AttrGetter()
-	if attrs.String("action") != "raise_hand" || attrs.String("call-id") == "" ||
-		attrs.JID("call-creator").IsEmpty() {
+	if attrs.String("call-id") == "" || attrs.JID("call-creator").IsEmpty() {
 		return false, fmt.Errorf("signaling: parse raise hand: invalid identity or action")
 	}
-	child, ok := node.GetOptionalChildByTag("raise_hand")
-	if !ok {
-		return false, fmt.Errorf("signaling: parse raise hand: missing state")
+	var stateAttr string
+	switch node.Tag {
+	case "user_action":
+		if attrs.String("action") != "raise_hand" {
+			return false, fmt.Errorf("signaling: parse raise hand: invalid identity or action")
+		}
+		child, ok := node.GetOptionalChildByTag("raise_hand")
+		if !ok {
+			return false, fmt.Errorf("signaling: parse raise hand: missing state")
+		}
+		stateAttr = child.AttrGetter().String("raise-hand-state")
+	case "raise_hand":
+		stateAttr = attrs.String("raise-hand-state")
+	default:
+		return false, fmt.Errorf("signaling: parse raise hand: unexpected node")
 	}
-	switch child.AttrGetter().String("raise-hand-state") {
+	switch stateAttr {
 	case "1":
 		return true, nil
 	case "0":

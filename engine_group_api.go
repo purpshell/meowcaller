@@ -21,44 +21,71 @@ func (e *engine) placeGroupCall(
 	if err := e.requireRawCallAdapter(); err != nil {
 		return nil, err
 	}
+	if opts.Lightweight && opts.Video {
+		return nil, errors.New("meowcaller: lightweight voice chat calls are audio-only")
+	}
 	self := e.c.wa.Store.GetLID()
 	if self.IsEmpty() {
 		return nil, errors.New("meowcaller: no own LID on this session")
-	}
-	selected, err := e.resolveGroupTargets(ctx, targets, self)
-	if err != nil {
-		return nil, err
 	}
 	groupJID, err := parseOptionalGroupJID(opts.GroupJID)
 	if err != nil {
 		return nil, err
 	}
-	participants, err := e.discoverGroupParticipants(ctx, append([]types.JID{self.ToNonAD()}, selected...))
-	if err != nil {
-		return nil, err
+	if opts.Lightweight && groupJID.IsEmpty() {
+		return nil, errors.New("meowcaller: lightweight voice chat requires a group JID")
+	}
+	phash := strings.TrimSpace(opts.Phash)
+	var selected []types.JID
+	var participants []signaling.GroupCallParticipant
+	if opts.Lightweight && opts.PhashOnly {
+		if phash == "" {
+			return nil, errors.New("meowcaller: phash-only voice chat requires a phash")
+		}
+	} else {
+		selected, err = e.resolveGroupTargets(ctx, targets, self, opts.Lightweight)
+		if err != nil {
+			return nil, err
+		}
+		if opts.Lightweight && phash == "" {
+			allLIDs := append([]types.JID{self.ToNonAD()}, selected...)
+			phash = signaling.ComputePhashV1(allLIDs)
+		}
+		participants, err = e.discoverGroupParticipants(ctx, append([]types.JID{self.ToNonAD()}, selected...))
+		if err != nil {
+			return nil, err
+		}
 	}
 	callID := newCallID()
 	node, err := signaling.BuildInitialGroupOffer(signaling.InitialGroupOfferParams{
 		CallID: callID, CallCreator: self, GroupJID: groupJID,
 		Participants: participants, Video: opts.Video,
+		Lightweight: opts.Lightweight, Phash: phash,
 	})
 	if err != nil {
 		return nil, err
 	}
 	node.Attrs["id"] = e.nextCallNodeID()
+	peer := groupJID
+	if len(selected) > 0 {
+		peer = selected[0]
+	}
 	call := &Call{
-		eng: e, id: callID, peer: selected[0], phase: CallPhaseCalling,
+		eng: e, id: callID, peer: peer, phase: CallPhaseCalling,
 		groupState: selectedGroupCallState(selected),
+		lightweight: opts.Lightweight, groupJID: groupJID,
 	}
 	e.mu.Lock()
 	m := e.entry(callID)
 	m.call = call
 	m.selfLID = self.String()
-	m.peerLID = selected[0].String()
+	m.peerLID = peer.String()
 	m.creator = self
 	m.from = types.NewJID(callID, "call")
 	m.direction = CallDirectionOutgoing
 	m.group = true
+	m.lightweight = opts.Lightweight
+	m.groupJID = groupJID
 	m.localVideo = opts.Video
 	m.remoteVideo = opts.Video
 	m.inviteSelfDevice = groupCallDevice{
@@ -74,7 +101,74 @@ func (e *engine) placeGroupCall(
 		Str("call_id", callID).
 		Int("target_count", len(selected)).
 		Bool("video", opts.Video).
+		Bool("lightweight", opts.Lightweight).
 		Msg("group offer sent")
+	return call, nil
+}
+
+func (e *engine) joinVoiceChat(ctx context.Context, params JoinVoiceChatParams) (*Call, error) {
+	if err := e.requireRawCallAdapter(); err != nil {
+		return nil, err
+	}
+	callID := strings.TrimSpace(params.CallID)
+	if callID == "" {
+		return nil, errors.New("meowcaller: voice chat call ID is required")
+	}
+	if existing := e.lookup(callID); existing != nil && existing.call != nil && existing.call.State() == CallPhaseRinging {
+		if err := existing.call.Answer(); err != nil {
+			return nil, err
+		}
+		return existing.call, nil
+	}
+	self := e.c.wa.Store.GetLID()
+	if self.IsEmpty() {
+		return nil, errors.New("meowcaller: no own LID on this session")
+	}
+	creator := self
+	if rawCreator := strings.TrimSpace(params.CallCreator); rawCreator != "" {
+		parsed, err := types.ParseJID(rawCreator)
+		if err != nil || parsed.IsEmpty() {
+			return nil, errors.New("meowcaller: invalid voice chat call creator")
+		}
+		creator = parsed
+	}
+	groupJID, err := parseOptionalGroupJID(params.GroupJID)
+	if err != nil {
+		return nil, err
+	}
+	node, err := signaling.BuildVoiceChatAccept(signaling.VoiceChatAcceptParams{
+		CallID: callID, CallCreator: creator, GroupJID: groupJID,
+		Phash: params.Phash, RequestID: e.nextCallNodeID(),
+	})
+	if err != nil {
+		return nil, err
+	}
+	call := &Call{
+		eng: e, id: callID, peer: creator, phase: CallPhaseConnecting,
+		lightweight: true, groupJID: groupJID,
+	}
+	e.mu.Lock()
+	m := e.entry(callID)
+	m.call = call
+	m.selfLID = self.String()
+	m.peerLID = creator.String()
+	m.creator = creator
+	m.from = types.NewJID(callID, "call")
+	m.direction = CallDirectionOutgoing
+	m.group = true
+	m.lightweight = true
+	m.groupJID = groupJID
+	m.localVideo = false
+	m.remoteVideo = false
+	m.inviteSelfDevice = groupCallDevice{
+		JID: self, CapabilityVersion: 1,
+		Capability: append([]byte(nil), signaling.CapabilityOffer...),
+	}
+	e.mu.Unlock()
+	if err = e.transmitCallNode(ctx, node); err != nil {
+		e.finishCall(callID, "join_failed")
+		return nil, fmt.Errorf("meowcaller: join voice chat: %w", err)
+	}
 	return call, nil
 }
 
@@ -171,6 +265,84 @@ func (e *engine) ringParticipant(ctx context.Context, callID, target string) err
 	return nil
 }
 
+func (e *engine) waveParticipant(ctx context.Context, callID, target string) error {
+	return e.sendWaveToTarget(ctx, callID, target, signaling.SilenceReasonVCWave)
+}
+
+func (e *engine) waveAll(ctx context.Context, callID string) error {
+	if err := e.requireRawCallAdapter(); err != nil {
+		return err
+	}
+	_, participants, _, err := e.groupInviteRoster(callID)
+	if err != nil {
+		return err
+	}
+	self := e.c.wa.Store.GetLID().ToNonAD()
+	var errs []error
+	for _, participant := range participants {
+		if participant.State == "connected" || participant.JID.ToNonAD() == self {
+			continue
+		}
+		if sendErr := e.sendWaveToTarget(ctx, callID, participant.JID.ToNonAD().String(), signaling.SilenceReasonVCWaveAll); sendErr != nil {
+			errs = append(errs, sendErr)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+func (e *engine) sendWaveToTarget(ctx context.Context, callID, target, silenceReason string) error {
+	if err := e.requireRawCallAdapter(); err != nil {
+		return err
+	}
+	targetLID, err := resolvePeerLID(ctx, e.c.wa, target)
+	if err != nil {
+		return err
+	}
+	targetLID = targetLID.ToNonAD()
+	self := e.c.wa.Store.GetLID()
+	if targetLID == self.ToNonAD() {
+		return errors.New("meowcaller: cannot wave at this client")
+	}
+	creator, participants, _, err := e.groupInviteRoster(callID)
+	if err != nil {
+		return err
+	}
+	connected := make([]signaling.GroupCallParticipant, 0, len(participants))
+	for _, participant := range participants {
+		if participant.JID.ToNonAD() == targetLID && participant.State == "connected" {
+			return errors.New("meowcaller: participant is already connected")
+		}
+		if participant.State == "connected" {
+			connected = append(connected, participant)
+		}
+	}
+	if len(connected) == 0 {
+		return errors.New("meowcaller: group call has no connected participant roster")
+	}
+	targetDevices, err := e.discoverTargetDevices(ctx, targetLID)
+	if err != nil {
+		return err
+	}
+	node, err := signaling.BuildGroupInviteOffer(signaling.GroupInviteOfferParams{
+		CallID:        callID,
+		To:            targetLID,
+		CallCreator:   creator,
+		TargetDevices: targetDevices,
+		Participants:  connected,
+		Video:         false,
+		Lightweight:   true,
+		SilenceReason: silenceReason,
+	})
+	if err != nil {
+		return err
+	}
+	node.Attrs["id"] = e.nextCallNodeID()
+	if err = e.transmitCallNode(ctx, node); err != nil {
+		return fmt.Errorf("meowcaller: wave participant: %w", err)
+	}
+	return nil
+}
+
 func (e *engine) groupInviteRoster(
 	callID string,
 ) (types.JID, []signaling.GroupCallParticipant, bool, error) {
@@ -261,6 +433,7 @@ func (e *engine) resolveGroupTargets(
 	ctx context.Context,
 	targets []string,
 	self types.JID,
+	lightweight bool,
 ) ([]types.JID, error) {
 	// Source of truth: https://github.com/purpshell/meowcaller/blob/ceaa2156015e8f24e09328fb7a9c89203295efff/datasheets/api-initial-group-call.md#L82-L99
 	selected := make([]types.JID, 0, len(targets))
@@ -279,6 +452,12 @@ func (e *engine) resolveGroupTargets(
 		}
 		seen[participant] = struct{}{}
 		selected = append(selected, participant)
+	}
+	if lightweight {
+		if len(selected) < 1 {
+			return nil, errors.New("meowcaller: voice chat requires at least one distinct remote target")
+		}
+		return selected, nil
 	}
 	if len(selected) < 2 {
 		return nil, errors.New("meowcaller: group call requires at least two distinct remote targets")
@@ -344,13 +523,17 @@ func selectedGroupCallState(targets []types.JID) *GroupCallState {
 	return state
 }
 
-func (e *engine) createPublicCallLink(ctx context.Context, media callLinkMedia) (*callLinkCreateResult, error) {
+func (e *engine) createPublicCallLink(
+	ctx context.Context,
+	media callLinkMedia,
+	opts signaling.CallLinkCreateOptions,
+) (*callLinkCreateResult, error) {
 	// Source of truth: https://github.com/tulir/whatsmeow/blob/3775fbadf88fdf44ada62ae5c5db5d7cc6f26259/call_link.go#L17-L50
 	if err := e.requireRawCallAdapter(); err != nil {
 		return nil, err
 	}
 	requestID := e.nextCallNodeID()
-	node, err := signaling.BuildCallLinkCreate(signaling.CallLinkMedia(media), requestID)
+	node, err := signaling.BuildCallLinkCreateWithOptions(signaling.CallLinkMedia(media), requestID, opts)
 	if err != nil {
 		return nil, err
 	}
@@ -369,13 +552,14 @@ func (e *engine) previewPublicCallLink(
 	ctx context.Context,
 	token string,
 	media callLinkMedia,
+	action signaling.CallLinkQueryAction,
 ) (*callLinkPreviewResult, error) {
 	// Source of truth: https://github.com/tulir/whatsmeow/blob/3775fbadf88fdf44ada62ae5c5db5d7cc6f26259/call_link.go#L52-L74
 	if err := e.requireRawCallAdapter(); err != nil {
 		return nil, err
 	}
 	requestID := e.nextCallNodeID()
-	node, err := signaling.BuildCallLinkQuery(token, signaling.CallLinkMedia(media), requestID)
+	node, err := signaling.BuildCallLinkQueryWithAction(token, signaling.CallLinkMedia(media), action, requestID)
 	if err != nil {
 		return nil, err
 	}
@@ -392,6 +576,30 @@ func (e *engine) previewPublicCallLink(
 		Creator: preview.Creator, CreatorPN: preview.CreatorPN,
 		WaitingRoomEnabled: preview.WaitingRoomEnabled, IsAdmin: preview.IsAdmin,
 	}, nil
+}
+
+func (e *engine) setCallLinkApprovalRequired(
+	ctx context.Context,
+	token string,
+	media callLinkMedia,
+	enabled bool,
+) error {
+	if err := e.requireRawCallAdapter(); err != nil {
+		return err
+	}
+	requestID := e.nextCallNodeID()
+	node, err := signaling.BuildCallLinkWaitingRoomToggle(token, signaling.CallLinkMedia(media), enabled, requestID)
+	if err != nil {
+		return err
+	}
+	response, err := e.requestCall(ctx, node, requestID)
+	if err != nil {
+		return fmt.Errorf("meowcaller: toggle call-link waiting room: %w", err)
+	}
+	if _, err = signaling.ParseCallLinkWaitingRoomToggleAck(response); err != nil {
+		return fmt.Errorf("meowcaller: toggle call-link waiting room: %w", err)
+	}
+	return nil
 }
 
 func (e *engine) joinPublicCallLink(
@@ -514,6 +722,35 @@ func (e *engine) controlWaitingParticipant(
 	return e.requestWaitingRoomControl(ctx, node)
 }
 
+func (e *engine) admitAllWaitingParticipants(ctx context.Context, callID string) error {
+	if err := e.requireRawCallAdapter(); err != nil {
+		return err
+	}
+	e.mu.Lock()
+	m := e.calls[callID]
+	var call *Call
+	if m != nil {
+		call = m.call
+	}
+	e.mu.Unlock()
+	if call == nil || call.State() == CallPhaseEnded {
+		return errors.New("meowcaller: group call is not active")
+	}
+	state, ok := call.WaitingRoomState()
+	if !ok {
+		return nil
+	}
+	for _, user := range state.Users {
+		if user.State != "waiting_room_joined" && user.State != "pending" && user.State != "" {
+			continue
+		}
+		if err := e.controlWaitingParticipant(ctx, callID, user.JID.ToNonAD().String(), true); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (e *engine) setHandRaised(callID string, raised bool) error {
 	// Source of truth: https://github.com/purpshell/meowcaller/blob/36d54857c74e45ccb08f6444a32d2afa13f20be9/datasheets/group-video-reactions.md#L31-L43
 	if err := e.requireRawCallAdapter(); err != nil {
@@ -550,6 +787,14 @@ func (e *engine) setScreenShare(callID string, active bool, screenShareID *uint3
 	// Source of truth: https://github.com/purpshell/meowcaller/blob/36d54857c74e45ccb08f6444a32d2afa13f20be9/datasheets/group-video-reactions.md#L44-L56
 	if err := e.requireRawCallAdapter(); err != nil {
 		return err
+	}
+	if active {
+		e.mu.Lock()
+		lw := e.calls[callID] != nil && e.calls[callID].lightweight
+		e.mu.Unlock()
+		if lw {
+			return errors.New("meowcaller: lightweight voice chat calls are audio-only")
+		}
 	}
 	creator, err := e.callControlCreator(callID)
 	if err != nil {

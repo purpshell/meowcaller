@@ -59,6 +59,8 @@ type GroupCallUpdate struct {
 	CallID         string
 	CallCreator    types.JID
 	GroupJID       types.JID
+	Lightweight    bool
+	SilenceReason  string
 	TransactionID  uint32
 	Media          string
 	ConnectedLimit uint32
@@ -163,6 +165,10 @@ type InitialGroupOfferParams struct {
 	GroupJID     types.JID
 	Participants []GroupCallParticipant
 	Video        bool
+	// Lightweight marks an audio-only group voice chat (offer attr lightweight="1").
+	Lightweight bool
+	// Phash carries the phashV1 group membership hash on lightweight voice chats.
+	Phash string
 }
 
 // BuildActiveGroupPreaccept builds the eager response to an active-call invite.
@@ -215,24 +221,40 @@ func BuildInitialGroupOffer(params InitialGroupOfferParams) (waBinary.Node, erro
 	if params.CallCreator.IsEmpty() {
 		return waBinary.Node{}, fmt.Errorf("signaling: build initial group offer: call creator is required")
 	}
-	if len(params.Participants) < 3 {
+	if params.Lightweight {
+		if params.Video {
+			return waBinary.Node{}, fmt.Errorf("signaling: build initial group offer: lightweight voice chat calls are audio-only")
+		}
+		if params.GroupJID.IsEmpty() || params.GroupJID.Server != types.GroupServer {
+			return waBinary.Node{}, fmt.Errorf("signaling: build initial group offer: lightweight voice chat requires a group JID")
+		}
+		if len(params.Participants) < 2 && params.Phash == "" {
+			return waBinary.Node{}, fmt.Errorf("signaling: build initial group offer: lightweight voice chat requires participants or phash")
+		}
+	} else if len(params.Participants) < 3 {
 		return waBinary.Node{}, fmt.Errorf("signaling: build initial group offer: self and at least two remote participants are required")
-	}
-	users, err := buildGroupUsers(params.Participants, params.CallCreator, params.Video)
-	if err != nil {
-		return waBinary.Node{}, err
 	}
 	children := []waBinary.Node{audioOpus("8000"), audioOpus("16000")}
 	if params.Video {
 		children = append(children, groupVideoOfferNode())
 	}
-	children = append(children,
-		waBinary.Node{Tag: "net", Attrs: waBinary.Attrs{"medium": "3"}},
-		waBinary.Node{Tag: "group_info", Content: users},
-	)
+	children = append(children, waBinary.Node{Tag: "net", Attrs: waBinary.Attrs{"medium": "3"}})
+	if len(params.Participants) > 0 {
+		users, err := buildGroupUsers(params.Participants, params.CallCreator, params.Video)
+		if err != nil {
+			return waBinary.Node{}, err
+		}
+		children = append(children, waBinary.Node{Tag: "group_info", Content: users})
+	}
 	offer := offerAction("offer", params.CallID, params.CallCreator, children)
 	if !params.GroupJID.IsEmpty() {
 		offer.Attrs["group-jid"] = params.GroupJID
+	}
+	if params.Lightweight {
+		offer.Attrs["lightweight"] = "1"
+	}
+	if params.Phash != "" {
+		offer.Attrs["phash"] = params.Phash
 	}
 	return callWrap(types.NewJID(params.CallID, "call"), nil, offer), nil
 }
@@ -245,6 +267,10 @@ type GroupInviteOfferParams struct {
 	TargetDevices []types.JID
 	Participants  []GroupCallParticipant
 	Video         bool
+	// Lightweight sets lightweight="1" for audio-only voice chat waves/invites.
+	Lightweight bool
+	// SilenceReason emits <silence reason="..."/> (e.g. "vc_wave", "vc_wave_all").
+	SilenceReason string
 }
 
 // BuildGroupInviteOffer builds a singular active-call participant offer.
@@ -252,6 +278,9 @@ func BuildGroupInviteOffer(params GroupInviteOfferParams) (waBinary.Node, error)
 	// Source of truth: https://github.com/purpshell/meowcaller/blob/25eda415afb0f926112ca375c5892b95b4bd6f60/datasheets/voip-group-invite-offer.md#L81-L106
 	if params.CallID == "" || params.To.IsEmpty() || params.CallCreator.IsEmpty() {
 		return waBinary.Node{}, fmt.Errorf("signaling: build group invite offer: call identity and target are required")
+	}
+	if params.Lightweight && params.Video {
+		return waBinary.Node{}, fmt.Errorf("signaling: build group invite offer: lightweight voice chat calls are audio-only")
 	}
 	if len(params.TargetDevices) == 0 || len(params.Participants) == 0 {
 		return waBinary.Node{}, fmt.Errorf("signaling: build group invite offer: target devices and roster are required")
@@ -269,7 +298,14 @@ func BuildGroupInviteOffer(params GroupInviteOfferParams) (waBinary.Node, error)
 		destinationTo(params.TargetDevices),
 		waBinary.Node{Tag: "group_info", Content: users},
 	)
-	return callWrap(params.To, nil, offerAction("offer", params.CallID, params.CallCreator, children)), nil
+	if params.SilenceReason != "" {
+		children = append(children, waBinary.Node{Tag: "silence", Attrs: waBinary.Attrs{"reason": params.SilenceReason}})
+	}
+	offer := offerAction("offer", params.CallID, params.CallCreator, children)
+	if params.Lightweight {
+		offer.Attrs["lightweight"] = "1"
+	}
+	return callWrap(params.To, nil, offer), nil
 }
 
 func buildGroupUsers(participants []GroupCallParticipant, creator types.JID, video bool) ([]waBinary.Node, error) {
@@ -313,24 +349,38 @@ func ParseGroupInviteSnapshot(offer *waBinary.Node) (*GroupCallUpdate, bool, err
 	if offer == nil || offer.Tag != "offer" {
 		return nil, false, fmt.Errorf("signaling: parse group invite snapshot: unexpected offer")
 	}
-	groupInfo, ok := offer.GetOptionalChildByTag("group_info")
-	if !ok {
+	meta := ParseOfferMetadata(offer)
+	groupInfo, hasGroupInfo := offer.GetOptionalChildByTag("group_info")
+	isLightweightVC := meta.Lightweight || IsVoiceChatSilenceReason(meta.SilenceReason)
+	if !hasGroupInfo && !isLightweightVC {
 		return nil, false, nil
 	}
 	attrs := offer.AttrGetter()
-	update := &GroupCallUpdate{CallID: attrs.String("call-id"), CallCreator: attrs.JID("call-creator")}
+	update := &GroupCallUpdate{
+		CallID:        attrs.String("call-id"),
+		CallCreator:   attrs.JID("call-creator"),
+		GroupJID:      meta.GroupJID,
+		Lightweight:   meta.Lightweight,
+		SilenceReason: meta.SilenceReason,
+		Joinable:      meta.Joinable,
+	}
 	if err := attrs.Error(); err != nil {
 		return nil, false, fmt.Errorf("signaling: parse group invite identity: %w", err)
 	}
-	groupAttrs := groupInfo.AttrGetter()
-	if callID := groupAttrs.OptionalString("call-id"); callID != "" && callID != update.CallID {
-		return nil, false, fmt.Errorf("signaling: group invite call ID mismatch")
-	}
-	if creator := groupAttrs.OptionalJIDOrEmpty("call-creator"); !creator.IsEmpty() && creator != update.CallCreator {
-		return nil, false, fmt.Errorf("signaling: group invite creator mismatch")
-	}
-	if err := parseGroupInfo(&groupInfo, update); err != nil {
-		return nil, false, err
+	if hasGroupInfo {
+		groupAttrs := groupInfo.AttrGetter()
+		if callID := groupAttrs.OptionalString("call-id"); callID != "" && callID != update.CallID {
+			return nil, false, fmt.Errorf("signaling: group invite call ID mismatch")
+		}
+		if creator := groupAttrs.OptionalJIDOrEmpty("call-creator"); !creator.IsEmpty() && creator != update.CallCreator {
+			return nil, false, fmt.Errorf("signaling: group invite creator mismatch")
+		}
+		if err := parseGroupInfo(&groupInfo, update); err != nil {
+			return nil, false, err
+		}
+		if update.GroupJID.IsEmpty() && !meta.GroupJID.IsEmpty() {
+			update.GroupJID = meta.GroupJID
+		}
 	}
 	update.Joinable = attrs.OptionalString("joinable") == "1"
 	return update, true, nil

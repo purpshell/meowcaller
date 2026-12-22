@@ -733,7 +733,7 @@ func TestAnswerSendsAcceptAtOnce(t *testing.T) {
 }
 
 // TestInboundMuteV2OnlyReportsMuteState checks that a caller's mute_v2 after
-// Answer reaches OnMuteState and sends nothing, in particular no second accept.
+// Answer reaches OnMuteState, sends only typed mute_v2 acks (no second accept).
 func TestInboundMuteV2OnlyReportsMuteState(t *testing.T) {
 	eng, call := testEngineWithIncomingCall()
 	var sent []waBinary.Node
@@ -755,8 +755,20 @@ func TestInboundMuteV2OnlyReportsMuteState(t *testing.T) {
 			}}},
 		})
 	}
-	if len(sent) != 1 {
-		t.Fatalf("sent %d stanzas, want only the accept from Answer", len(sent))
+	callStanzas := 0
+	muteAcks := 0
+	for _, node := range sent {
+		switch node.Tag {
+		case "call":
+			callStanzas++
+		case "ack":
+			if node.AttrGetter().String("class") == "call" && node.AttrGetter().String("type") == "mute_v2" {
+				muteAcks++
+			}
+		}
+	}
+	if callStanzas != 1 || muteAcks != 2 || len(sent) != 3 {
+		t.Fatalf("sent %d stanzas (calls=%d muteAcks=%d), want 1 accept + 2 mute_v2 acks", len(sent), callStanzas, muteAcks)
 	}
 	if len(states) != 2 || states[0] || !states[1] {
 		t.Fatalf("mute states = %v, want [false true]", states)

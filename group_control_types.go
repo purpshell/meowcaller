@@ -13,6 +13,8 @@ type groupCallUpdate struct {
 	CallID         string
 	CallCreator    types.JID
 	GroupJID       types.JID
+	Lightweight    bool
+	SilenceReason  string
 	TransactionID  uint32
 	Media          string
 	ConnectedLimit uint32
@@ -114,7 +116,8 @@ func groupCallUpdateFromSignaling(update signaling.GroupCallUpdate) groupCallUpd
 	// Source of truth: https://github.com/purpshell/meowcaller/blob/699185f41519da3177c17ea6a10f9d4aa48b6941/datasheets/voip-group-call-state.md#L22-L68
 	out := groupCallUpdate{
 		CallID: update.CallID, CallCreator: update.CallCreator,
-		GroupJID: update.GroupJID, TransactionID: update.TransactionID,
+		GroupJID: update.GroupJID, Lightweight: update.Lightweight,
+		SilenceReason: update.SilenceReason, TransactionID: update.TransactionID,
 		Media: update.Media, ConnectedLimit: update.ConnectedLimit,
 		Joinable: update.Joinable, AVUpgradable: update.AVUpgradable,
 		RekeyRequested: update.RekeyRequested,

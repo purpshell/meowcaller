@@ -51,6 +51,18 @@ type Call struct {
 	handRaises                map[types.JID]bool
 	onScreenShare             func(ScreenShareState)
 	screenShares              map[types.JID]ScreenShareState
+	lightweight               bool
+	silenceReason             string
+	groupJID                  types.JID
+	onWave                    func(WaveEvent)
+}
+
+// WaveEvent describes an incoming voice-chat wave/greet offer.
+type WaveEvent struct {
+	CallID   string
+	Sender   types.JID
+	GroupJID types.JID
+	Reason   string
 }
 
 // GroupCallState is a sanitized group-call roster. Transaction zero may contain
@@ -353,6 +365,57 @@ func (c *Call) AddParticipants(ctx context.Context, targets ...string) []error {
 	return results
 }
 
+// IsLightweight reports whether this call is an audio-only lightweight voice chat.
+func (c *Call) IsLightweight() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.lightweight
+}
+
+// SilenceReason returns the <silence reason="..."/> wire string received on the
+// offer that opened this call, or "" for ordinary ringing offers.
+func (c *Call) SilenceReason() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.silenceReason
+}
+
+// GroupJID returns the bound @g.us group JID for a linked group call or voice chat.
+func (c *Call) GroupJID() types.JID {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.groupJID
+}
+
+// WaveParticipant sends a silent voice-chat wave/greet offer (<silence reason="vc_wave"/>)
+// to one participant in an active group call or voice chat.
+func (c *Call) WaveParticipant(ctx context.Context, target string) error {
+	return c.eng.waveParticipant(ctx, c.id, target)
+}
+
+// WaveAll waves/greets every non-connected participant in the call roster with
+// <silence reason="vc_wave_all"/>.
+func (c *Call) WaveAll(ctx context.Context) error {
+	return c.eng.waveAll(ctx, c.id)
+}
+
+// OnWave registers a listener fired when a voice-chat wave/greet offer arrives
+// for this call.
+func (c *Call) OnWave(fn func(WaveEvent)) {
+	c.mu.Lock()
+	c.onWave = fn
+	c.mu.Unlock()
+}
+
+func (c *Call) dispatchWave(ev WaveEvent) {
+	c.mu.Lock()
+	fn := c.onWave
+	c.mu.Unlock()
+	if fn != nil {
+		fn(ev)
+	}
+}
+
 // RingParticipant rings one non-connected participant already present in this call's roster.
 func (c *Call) RingParticipant(ctx context.Context, target string) error {
 	// Source of truth: https://github.com/purpshell/meowcaller/blob/160912971e6bc2a4aa79ac3aafcf08360075e3fc/datasheets/api-group-participant-invite.md#L23-L100
@@ -453,6 +516,11 @@ func (c *Call) SetApprovalRequired(ctx context.Context, enabled bool) error {
 // AdmitParticipant admits one waiting-room user after a matching provider ACK.
 func (c *Call) AdmitParticipant(ctx context.Context, user string) error {
 	return c.eng.controlWaitingParticipant(ctx, c.id, user, true)
+}
+
+// AdmitAllParticipants admits every pending user currently in the waiting room.
+func (c *Call) AdmitAllParticipants(ctx context.Context) error {
+	return c.eng.admitAllWaitingParticipants(ctx, c.id)
 }
 
 // DenyParticipant denies one waiting-room user after a matching provider ACK.

@@ -39,7 +39,7 @@ func (e *engine) onUnknownCallEvent(node *waBinary.Node) {
 			return
 		}
 		e.applyWaitingRoomUpdate(*room)
-	case "user_action":
+	case "user_action", "raise_hand":
 		raised, parseErr := signaling.ParseRaiseHand(&envelope.Action)
 		if parseErr != nil {
 			e.c.log.Warn().Err(parseErr).Str("call_id", envelope.CallID).Msg("parse hand state failed")
