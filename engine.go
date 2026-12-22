@@ -45,6 +45,11 @@ type engine struct {
 	// staleOffers are call-ids whose <offer> the server replayed from the offline
 	// queue too late to ring (see offerQueuedTooLong).
 	staleOffers map[string]struct{}
+	// announcedVoiceChats tracks call-ids that arrived as non-joinable wave
+	// announcements without entering the ringing-call slot, so a later terminate
+	// never emits bogus missed-call state and a subsequent joinable="1" invite
+	// offer under the same call-id is never blocked.
+	announcedVoiceChats map[string]struct{}
 }
 
 // staleOfferQueueTime is how long an offer may have waited in the server's
@@ -154,7 +159,7 @@ type engineCall struct {
 
 // newEngine creates the engine for a Client.
 func newEngine(c *Client) *engine {
-	e := &engine{c: c, calls: map[string]*engineCall{}}
+	e := &engine{c: c, calls: map[string]*engineCall{}, announcedVoiceChats: map[string]struct{}{}}
 	if c != nil && c.wa != nil {
 		e.sendCallNode = func(ctx context.Context, node waBinary.Node) error {
 			return c.wa.DangerousInternals().SendNode(ctx, node)
@@ -611,25 +616,72 @@ func (e *engine) onOffer(ev *events.CallOffer) {
 		return
 	}
 	meta := signaling.ParseOfferMetadata(ev.Data)
-	if signaling.IsWaveSilenceReason(meta.SilenceReason) {
+	if meta.IsAnnouncementOffer() {
+		sender := ev.From.ToNonAD()
+		if sender.IsEmpty() {
+			sender = ev.CallCreator.ToNonAD()
+		}
+		groupJID := meta.GroupJID
+		if groupJID.IsEmpty() {
+			groupJID = ev.GroupJID
+		}
 		if existing := e.lookup(ev.CallID); existing != nil && existing.call != nil && existing.call.State() != CallPhaseEnded {
-			sender := ev.From.ToNonAD()
-			if sender.IsEmpty() {
-				sender = ev.CallCreator.ToNonAD()
+			if signaling.IsWaveSilenceReason(meta.SilenceReason) {
+				existing.call.dispatchWave(WaveEvent{
+					CallID:   ev.CallID,
+					Sender:   sender,
+					GroupJID: groupJID,
+					Reason:   meta.SilenceReason,
+				})
 			}
-			groupJID := meta.GroupJID
-			if groupJID.IsEmpty() {
-				groupJID = ev.GroupJID
-			}
-			existing.call.dispatchWave(WaveEvent{
-				CallID:   ev.CallID,
-				Sender:   sender,
-				GroupJID: groupJID,
-				Reason:   meta.SilenceReason,
-			})
 			return
 		}
+		// Offer #1 of WhatsApp's two-offer voice chat flow: lightweight="1" without
+		// joinable="1". Never admit it into the ringing-call slot (which would
+		// block Offer #2 under the same call-id) and never send <preaccept>/<accept>
+		// (WhatsApp rejects direct accept with error="403").
+		var participants []GroupCallParticipant
+		if snap, ok, err := signaling.ParseGroupInviteSnapshot(ev.Data); err == nil && ok && snap != nil {
+			if groupJID.IsEmpty() {
+				groupJID = snap.GroupJID
+			}
+			state := groupCallStateFromUpdate(groupCallUpdateFromSignaling(*snap))
+			participants = state.Participants
+		}
+		e.mu.Lock()
+		if e.announcedVoiceChats == nil {
+			e.announcedVoiceChats = map[string]struct{}{}
+		}
+		if len(e.announcedVoiceChats) >= maxStaleOffers {
+			clear(e.announcedVoiceChats)
+		}
+		e.announcedVoiceChats[ev.CallID] = struct{}{}
+		e.mu.Unlock()
+		e.c.log.Info().
+			Str("call_id", ev.CallID).
+			Str("group_jid", groupJID.String()).
+			Str("silence_reason", meta.SilenceReason).
+			Msg("voice chat announcement offer received; not ringing")
+		if fn := e.c.voiceChatHandler(); fn != nil {
+			creator := ev.CallCreator
+			if creator.IsEmpty() {
+				creator = ev.From
+			}
+			fn(VoiceChatAnnouncement{
+				CallID:        ev.CallID,
+				CallCreator:   creator,
+				From:          ev.From,
+				GroupJID:      groupJID,
+				SilenceReason: meta.SilenceReason,
+				Phash:         meta.Phash,
+				Participants:  participants,
+			})
+		}
+		return
 	}
+	e.mu.Lock()
+	delete(e.announcedVoiceChats, ev.CallID)
+	e.mu.Unlock()
 	groupSnapshot, isGroup, groupErr := signaling.ParseGroupInviteSnapshot(ev.Data)
 	if groupErr != nil {
 		e.c.log.Warn().Err(groupErr).Str("call_id", ev.CallID).Msg("parse inbound group offer failed")
@@ -1380,9 +1432,10 @@ func (e *engine) onCallRaw(callNode *waBinary.Node) bool {
 			}
 			return false
 		}
-		// Silenced offers (<silence reason="..."/>) receive a normal typed <ack>
-		// instead of an offer <receipt> (Android X/C37349Ga9.java:793-796).
-		if signaling.OfferUsesAckInsteadOfReceipt(&kids[0]) {
+		// Silenced offers (<silence reason="..."/>) and non-joinable voice-chat
+		// wave announcements receive a normal typed <ack> instead of an offer
+		// <receipt> (Android X/C37349Ga9.java:793-796; Baileys#3281).
+		if signaling.OfferUsesAckInsteadOfReceipt(&kids[0]) || signaling.IsVoiceChatWaveOffer(&kids[0]) {
 			e.sendTypedCallAck(callNode, "offer")
 			e.onOffer(callOfferEventFromNode(callNode, &kids[0]))
 			return true
@@ -1586,6 +1639,15 @@ func (e *engine) onVideoStanza(v *waBinary.Node) {
 
 // onTerminate tears down a call's media and fires the Call's OnEnd listener.
 func (e *engine) onTerminate(callID, reason string) {
+	e.mu.Lock()
+	_, wasAnnounced := e.announcedVoiceChats[callID]
+	delete(e.announcedVoiceChats, callID)
+	_, hasCall := e.calls[callID]
+	e.mu.Unlock()
+	if wasAnnounced && !hasCall {
+		e.c.log.Debug().Str("call_id", callID).Str("reason", reason).Msg("announced voice chat ended without ringing")
+		return
+	}
 	e.c.log.Info().Str("call_id", callID).Str("reason", reason).Msg("call terminated")
 	e.finishCall(callID, reason)
 }

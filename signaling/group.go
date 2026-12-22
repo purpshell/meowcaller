@@ -375,7 +375,7 @@ func ParseGroupInviteSnapshot(offer *waBinary.Node) (*GroupCallUpdate, bool, err
 		if creator := groupAttrs.OptionalJIDOrEmpty("call-creator"); !creator.IsEmpty() && creator != update.CallCreator {
 			return nil, false, fmt.Errorf("signaling: group invite creator mismatch")
 		}
-		if err := parseGroupInfo(&groupInfo, update); err != nil {
+		if err := parseGroupInfo(&groupInfo, update, !isLightweightVC); err != nil {
 			return nil, false, err
 		}
 		if update.GroupJID.IsEmpty() && !meta.GroupJID.IsEmpty() {
@@ -401,7 +401,7 @@ func ParseInitialGroupCallAck(node *waBinary.Node) (*GroupCallUpdate, bool, erro
 	if err := attrs.Error(); err != nil {
 		return nil, true, fmt.Errorf("signaling: parse initial group identity: %w", err)
 	}
-	if err := parseGroupInfo(&groupInfo, update); err != nil {
+	if err := parseGroupInfo(&groupInfo, update, false); err != nil {
 		return nil, true, err
 	}
 	if relay, ok := node.GetOptionalChildByTag("relay"); ok {
@@ -429,7 +429,7 @@ func ParseGroupUpdate(node *waBinary.Node) (*GroupCallUpdate, error) {
 	if !ok {
 		return nil, fmt.Errorf("signaling: parse group update: missing group_info")
 	}
-	if err := parseGroupInfo(&groupInfo, update); err != nil {
+	if err := parseGroupInfo(&groupInfo, update, true); err != nil {
 		return nil, err
 	}
 	if avUpgrade, ok := node.GetOptionalChildByTag("av_upgrade"); ok {
@@ -445,19 +445,35 @@ func ParseGroupUpdate(node *waBinary.Node) (*GroupCallUpdate, error) {
 	return update, nil
 }
 
-func parseGroupInfo(node *waBinary.Node, update *GroupCallUpdate) error {
+func parseGroupInfo(node *waBinary.Node, update *GroupCallUpdate, strict bool) error {
 	// Source of truth: https://github.com/purpshell/meowcaller/blob/68f039c1d44407788d543f2a510afd550c25591c/datasheets/voip-group-update-ingest.md#L20-L78
+	// Partial snapshots (ACKs such as initial offer/lobby ACKs and lightweight wave
+	// announcements) may omit update-plane attributes like transaction-id or
+	// connected-limit (whatsapp-rust wacore/src/stanza/group_call.rs:706-721).
 	attrs := node.AttrGetter()
 	update.GroupJID = attrs.OptionalJIDOrEmpty("group-jid")
-	update.Media = attrs.String("media")
+	if strict {
+		update.Media = attrs.String("media")
+	} else {
+		update.Media = attrs.OptionalString("media")
+	}
 	update.Joinable = attrs.OptionalString("joinable") == "1"
 	update.RekeyRequested = attrs.OptionalString("rekey") == "1"
 	var err error
-	if update.TransactionID, err = requiredUint32Attr(attrs, "transaction-id"); err != nil {
-		return fmt.Errorf("signaling: parse group transaction ID: %w", err)
-	}
-	if update.ConnectedLimit, err = requiredUint32Attr(attrs, "connected-limit"); err != nil {
-		return fmt.Errorf("signaling: parse group connected limit: %w", err)
+	if strict {
+		if update.TransactionID, err = requiredUint32Attr(attrs, "transaction-id"); err != nil {
+			return fmt.Errorf("signaling: parse group transaction ID: %w", err)
+		}
+		if update.ConnectedLimit, err = requiredUint32Attr(attrs, "connected-limit"); err != nil {
+			return fmt.Errorf("signaling: parse group connected limit: %w", err)
+		}
+	} else {
+		if update.TransactionID, _, err = optionalUint32Attr(attrs, "transaction-id"); err != nil {
+			return fmt.Errorf("signaling: parse group transaction ID: %w", err)
+		}
+		if update.ConnectedLimit, _, err = optionalUint32Attr(attrs, "connected-limit"); err != nil {
+			return fmt.Errorf("signaling: parse group connected limit: %w", err)
+		}
 	}
 	if err = attrs.Error(); err != nil {
 		return fmt.Errorf("signaling: parse group_info attributes: %w", err)

@@ -94,20 +94,20 @@ func TestStartVoiceChat33PlusGroupUsesPhashAndVoiceOnly(t *testing.T) {
 }
 
 func TestIncomingSilencedVoiceChatOfferUsesTypedAckAndSkipsPreaccept(t *testing.T) {
-	self := types.NewADJID("100", 0, 1)
-	creator := types.NewADJID("200", 0, 2)
+	self := types.JID{User: "100", Device: 1, Server: types.HiddenUserServer}
+	creator := types.JID{User: "200", Device: 2, Server: types.HiddenUserServer}
 	groupJID := types.NewJID("120363000000000040", types.GroupServer)
 	c, sent := testVoiceChatClient(self)
 
-	var gated IncomingOffer
-	c.offerGate = func(o IncomingOffer) bool {
-		gated = o
-		return true
-	}
+	var announced []VoiceChatAnnouncement
+	c.OnVoiceChat(func(a VoiceChatAnnouncement) { announced = append(announced, a) })
 	var incoming *Call
 	c.OnIncomingCall(func(call *Call) { incoming = call })
 
-	rawOffer := &waBinary.Node{
+	// Offer #1: wave/announcement offer (lightweight="1", joinable absent, <silence reason="vc_wave_all"/>).
+	// Must send typed <ack>, fire OnVoiceChat, NEVER fire OnIncomingCall, NEVER send <preaccept>,
+	// and NEVER occupy the ringing-call slot for VC-CALL-1.
+	waveAnnouncement := &waBinary.Node{
 		Tag: "call",
 		Attrs: waBinary.Attrs{
 			"from": creator,
@@ -123,13 +123,21 @@ func TestIncomingSilencedVoiceChatOfferUsesTypedAckAndSkipsPreaccept(t *testing.
 				"lightweight":  "1",
 			},
 			Content: []waBinary.Node{
-				{Tag: "silence", Attrs: waBinary.Attrs{"reason": signaling.SilenceReasonVCInit}},
+				{Tag: "silence", Attrs: waBinary.Attrs{"reason": signaling.SilenceReasonVCWaveAll}},
+				{
+					Tag: "group_info",
+					Content: []waBinary.Node{{
+						Tag:     "user",
+						Attrs:   waBinary.Attrs{"jid": creator.ToNonAD(), "state": "connected"},
+						Content: []waBinary.Node{{Tag: "device", Attrs: waBinary.Attrs{"jid": creator}}},
+					}},
+				},
 			},
 		}},
 	}
 
-	if !c.eng.onCallRaw(rawOffer) {
-		t.Fatal("silenced offer should be handled by onCallRaw")
+	if !c.eng.onCallRaw(waveAnnouncement) {
+		t.Fatal("wave announcement offer should be handled by onCallRaw")
 	}
 	if len(*sent) != 1 {
 		t.Fatalf("sent %d stanzas (want only typed ack, no preaccept): %+v", len(*sent), *sent)
@@ -138,14 +146,55 @@ func TestIncomingSilencedVoiceChatOfferUsesTypedAckAndSkipsPreaccept(t *testing.
 	if ack.Tag != "ack" || ack.AttrGetter().String("class") != "call" || ack.AttrGetter().String("type") != "offer" {
 		t.Fatalf("ack = %+v, want typed call offer ack", ack)
 	}
-	if !gated.Lightweight || gated.SilenceReason != signaling.SilenceReasonVCInit || gated.GroupJID != groupJID {
-		t.Fatalf("gated IncomingOffer = %+v", gated)
+	if incoming != nil {
+		t.Fatal("Offer #1 wave announcement must not enter OnIncomingCall")
 	}
-	if incoming == nil || !incoming.IsLightweight() || incoming.SilenceReason() != signaling.SilenceReasonVCInit || incoming.GroupJID() != groupJID {
-		t.Fatalf("incoming call = %+v", incoming)
+	if len(announced) != 1 || announced[0].CallID != "VC-CALL-1" || announced[0].GroupJID != groupJID || announced[0].SilenceReason != signaling.SilenceReasonVCWaveAll || len(announced[0].Participants) != 1 {
+		t.Fatalf("announced = %+v", announced)
+	}
+	if c.eng.lookup("VC-CALL-1") != nil {
+		t.Fatal("Offer #1 wave announcement must not occupy ringing call slot")
 	}
 
-	// Wave arriving for the already-tracked voice chat triggers OnWave instead of replacing the call.
+	// Offer #2: joinable invite offer under the SAME call-id (lightweight="1", joinable="1", no <silence>).
+	// Must enter OnIncomingCall cleanly and preaccept audio-only!
+	inviteOffer := &waBinary.Node{
+		Tag: "offer",
+		Attrs: waBinary.Attrs{
+			"call-id":      "VC-CALL-1",
+			"call-creator": creator,
+			"group-jid":    groupJID,
+			"lightweight":  "1",
+			"joinable":     "1",
+		},
+		Content: []waBinary.Node{{
+			Tag: "group_info",
+			Content: []waBinary.Node{
+				{
+					Tag:     "user",
+					Attrs:   waBinary.Attrs{"jid": creator.ToNonAD(), "state": "connected"},
+					Content: []waBinary.Node{{Tag: "device", Attrs: waBinary.Attrs{"jid": creator}}},
+				},
+				{
+					Tag:     "user",
+					Attrs:   waBinary.Attrs{"jid": self.ToNonAD(), "state": "outgoing"},
+					Content: []waBinary.Node{{Tag: "device", Attrs: waBinary.Attrs{"jid": self}}},
+				},
+			},
+		}},
+	}
+	c.eng.onOffer(callOfferEventFromNode(&waBinary.Node{
+		Tag:   "call",
+		Attrs: waBinary.Attrs{"from": creator, "id": "STANZA-VC-2", "t": "1700000005"},
+	}, inviteOffer))
+	if incoming == nil || !incoming.IsLightweight() || incoming.GroupJID() != groupJID || incoming.State() != CallPhaseRinging {
+		t.Fatalf("Offer #2 incoming call = %+v", incoming)
+	}
+	if (*sent)[len(*sent)-1].GetChildren()[0].Tag != "preaccept" {
+		t.Fatalf("Offer #2 should send preaccept, got %+v", (*sent)[len(*sent)-1])
+	}
+
+	// Wave arriving while the call is already tracked triggers Call.OnWave instead of replacing the call.
 	var waved WaveEvent
 	incoming.OnWave(func(ev WaveEvent) { waved = ev })
 	waveOffer := &waBinary.Node{
@@ -171,7 +220,7 @@ func TestIncomingSilencedVoiceChatOfferUsesTypedAckAndSkipsPreaccept(t *testing.
 		t.Fatalf("waved event = %+v", waved)
 	}
 
-	// JoinOngoingVoiceChat on already-ringing call answers it audio-only.
+	// JoinOngoingVoiceChat on already-ringing call answers it audio-only without needing <lobby/>.
 	joined, err := c.JoinOngoingVoiceChat(context.Background(), JoinVoiceChatParams{
 		CallID:      "VC-CALL-1",
 		CallCreator: creator.String(),
@@ -188,14 +237,70 @@ func TestIncomingSilencedVoiceChatOfferUsesTypedAckAndSkipsPreaccept(t *testing.
 	if accept.Tag != "accept" || signaling.OfferHasVideo(&accept) {
 		t.Fatalf("accept stanza = %+v, want audio-only accept", last)
 	}
+
+	// Announced-only voice chat that terminates without ringing suppresses bogus call end.
+	endedOffer := &waBinary.Node{
+		Tag:   "call",
+		Attrs: waBinary.Attrs{"from": creator, "id": "STANZA-VC-END"},
+		Content: []waBinary.Node{{
+			Tag: "offer",
+			Attrs: waBinary.Attrs{
+				"call-id": "VC-CALL-UNRING", "call-creator": creator,
+				"group-jid": groupJID, "lightweight": "1",
+			},
+			Content: []waBinary.Node{{Tag: "silence", Attrs: waBinary.Attrs{"reason": signaling.SilenceReasonVCInit}}},
+		}},
+	}
+	c.eng.onCallRaw(endedOffer)
+	c.eng.onTerminate("VC-CALL-UNRING", "ended")
+	c.eng.mu.Lock()
+	_, stillAnnounced := c.eng.announcedVoiceChats["VC-CALL-UNRING"]
+	c.eng.mu.Unlock()
+	if stillAnnounced {
+		t.Fatal("terminated announced voice chat was not cleaned up")
+	}
 }
 
 func TestJoinOngoingVoiceChatDirectAndAutoAck(t *testing.T) {
-	self := types.NewADJID("100", 0, 1)
-	creator := types.NewADJID("200", 0, 2)
+	self := types.JID{User: "100", Device: 1, Server: types.HiddenUserServer}
+	creator := types.JID{User: "200", Device: 2, Server: types.HiddenUserServer}
 	groupJID := types.NewJID("120363000000000040", types.GroupServer)
 	c, sent := testVoiceChatClient(self)
 
+	var lobbyReqs []waBinary.Node
+	c.eng.requestCallNode = func(_ context.Context, node waBinary.Node, id string) (*waBinary.Node, error) {
+		lobbyReqs = append(lobbyReqs, node)
+		return &waBinary.Node{
+			Tag:   "ack",
+			Attrs: waBinary.Attrs{"class": "call", "type": "lobby", "id": id},
+			Content: []waBinary.Node{{
+				Tag: "group_info",
+				Attrs: waBinary.Attrs{
+					"call-id": "VC-ONGOING", "call-creator": creator,
+					"group-jid": groupJID, "transaction-id": "3", "media": "audio",
+				},
+				Content: []waBinary.Node{{
+					Tag:     "user",
+					Attrs:   waBinary.Attrs{"jid": creator.ToNonAD(), "state": "connected"},
+					Content: []waBinary.Node{{Tag: "device", Attrs: waBinary.Attrs{"jid": creator}}},
+				}},
+			}},
+		}, nil
+	}
+
+	// QueryVoiceChatLobby sends <lobby query="1"/> without joining.
+	roster, err := c.QueryVoiceChatLobby(context.Background(), "VC-ONGOING", creator.String())
+	if err != nil || roster == nil || len(roster.Participants) != 1 {
+		t.Fatalf("QueryVoiceChatLobby = (%+v, %v)", roster, err)
+	}
+	if len(lobbyReqs) != 1 || lobbyReqs[0].GetChildren()[0].Tag != "lobby" || lobbyReqs[0].GetChildren()[0].AttrGetter().String("query") != "1" {
+		t.Fatalf("lobby query stanza = %+v", lobbyReqs)
+	}
+	if c.eng.lookup("VC-ONGOING") != nil {
+		t.Fatal("QueryVoiceChatLobby must not join the call")
+	}
+
+	// JoinOngoingVoiceChat sends <lobby/> (without query="1"), installs <group_info>, then <preaccept> + <accept>.
 	call, err := c.JoinOngoingVoiceChat(context.Background(), JoinVoiceChatParams{
 		CallID:      "VC-ONGOING",
 		CallCreator: creator.String(),
@@ -208,9 +313,15 @@ func TestJoinOngoingVoiceChatDirectAndAutoAck(t *testing.T) {
 	if !call.IsLightweight() || call.State() != CallPhaseConnecting {
 		t.Fatalf("ongoing join call lightweight=%v phase=%v", call.IsLightweight(), call.State())
 	}
-	accept := (*sent)[0].GetChildren()[0]
-	if accept.Tag != "accept" || accept.AttrGetter().String("lightweight") != "1" || accept.AttrGetter().String("phash") != "1:abc12345" {
-		t.Fatalf("ongoing voice chat accept = %+v", accept)
+	if len(lobbyReqs) != 2 || lobbyReqs[1].GetChildren()[0].Tag != "lobby" || lobbyReqs[1].GetChildren()[0].AttrGetter().OptionalString("query") != "" {
+		t.Fatalf("lobby enter stanza = %+v", lobbyReqs[1])
+	}
+	if len(*sent) != 2 || (*sent)[0].GetChildren()[0].Tag != "preaccept" || (*sent)[1].GetChildren()[0].Tag != "accept" {
+		t.Fatalf("expected [preaccept, accept] after lobby, got %+v", *sent)
+	}
+	accept := (*sent)[1].GetChildren()[0]
+	if signaling.OfferHasVideo(&accept) {
+		t.Fatalf("ongoing voice chat accept must be audio-only: %+v", accept)
 	}
 
 	// Auto-ack check for mute_v2 and reminder tags.

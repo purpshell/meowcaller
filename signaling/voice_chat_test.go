@@ -409,4 +409,54 @@ func TestNativeParityStanzas(t *testing.T) {
 	if err != nil || edited.Token != "TOK99" || edited.Media != CallLinkMediaVideo {
 		t.Fatalf("ParseCallLinkEditAck = (%+v, %v)", edited, err)
 	}
+
+	// Lobby enter & query stanzas + ACK parsing
+	lobbyEnter, err := BuildLobby("VC-LOBBY", creator, false, "REQ-LB1")
+	if err != nil {
+		t.Fatalf("BuildLobby(enter): %v", err)
+	}
+	if lobbyEnter.AttrGetter().JID("to") != types.NewJID("VC-LOBBY", "call") || lobbyEnter.AttrGetter().String("id") != "REQ-LB1" {
+		t.Fatalf("lobbyEnter envelope = %+v", lobbyEnter)
+	}
+	lbChild := lobbyEnter.GetChildren()[0]
+	if lbChild.Tag != "lobby" || lbChild.AttrGetter().String("call-id") != "VC-LOBBY" || lbChild.AttrGetter().JID("call-creator") != creator || lbChild.AttrGetter().OptionalString("query") != "" {
+		t.Fatalf("lobbyEnter child = %+v", lbChild)
+	}
+	lobbyQuery, err := BuildLobby("VC-LOBBY", creator, true, "REQ-LB2")
+	if err != nil {
+		t.Fatalf("BuildLobby(query): %v", err)
+	}
+	if lobbyQuery.GetChildren()[0].AttrGetter().String("query") != "1" {
+		t.Fatalf("lobbyQuery missing query=1: %+v", lobbyQuery)
+	}
+	lobbyAck := &waBinary.Node{
+		Tag:   "ack",
+		Attrs: waBinary.Attrs{"class": "call", "type": "lobby", "id": "REQ-LB1"},
+		Content: []waBinary.Node{{
+			Tag: "group_info",
+			Attrs: waBinary.Attrs{
+				"call-id": "VC-LOBBY", "call-creator": creator,
+				"group-jid": groupJID, "transaction-id": "4", "media": "audio",
+			},
+			Content: []waBinary.Node{{
+				Tag:   "user",
+				Attrs: waBinary.Attrs{"jid": creator.ToNonAD(), "state": "connected"},
+				Content: []waBinary.Node{{
+					Tag:   "device",
+					Attrs: waBinary.Attrs{"jid": creator},
+				}},
+			}},
+		}},
+	}
+	snap, ok, err := ParseLobbyAck(lobbyAck)
+	if err != nil || !ok || snap == nil || snap.CallID != "VC-LOBBY" || snap.TransactionID != 4 || len(snap.Participants) != 1 {
+		t.Fatalf("ParseLobbyAck = (%+v, %v, %v)", snap, ok, err)
+	}
+	lobbyErr := &waBinary.Node{
+		Tag:   "ack",
+		Attrs: waBinary.Attrs{"class": "call", "type": "lobby", "id": "REQ-LB1", "error": "403"},
+	}
+	if _, _, err := ParseLobbyAck(lobbyErr); err == nil {
+		t.Fatal("expected error for lobby error ACK")
+	}
 }

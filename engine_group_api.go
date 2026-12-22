@@ -115,7 +115,42 @@ func (e *engine) placeGroupCall(
 	return call, nil
 }
 
+func (e *engine) queryVoiceChatLobby(ctx context.Context, callID, callCreator string) (*GroupCallState, error) {
+	// Source of truth: WhatsApp.app ARM64 native wa-voip make_and_send_lobby_query / handle_lobby_ack.
+	if err := e.requireRawCallAdapter(); err != nil {
+		return nil, err
+	}
+	callID = strings.TrimSpace(callID)
+	if callID == "" {
+		return nil, errors.New("meowcaller: voice chat call ID is required")
+	}
+	creator, err := types.ParseJID(strings.TrimSpace(callCreator))
+	if err != nil || creator.IsEmpty() {
+		return nil, errors.New("meowcaller: invalid voice chat call creator")
+	}
+	requestID := e.nextCallNodeID()
+	node, err := signaling.BuildLobby(callID, creator, true, requestID)
+	if err != nil {
+		return nil, err
+	}
+	response, err := e.requestCall(ctx, node, requestID)
+	if err != nil {
+		return nil, fmt.Errorf("meowcaller: query voice chat lobby: %w", err)
+	}
+	snapshot, ok, err := signaling.ParseLobbyAck(response)
+	if err != nil {
+		return nil, fmt.Errorf("meowcaller: query voice chat lobby: %w", err)
+	}
+	if !ok || snapshot == nil {
+		return nil, nil
+	}
+	state := groupCallStateFromUpdate(groupCallUpdateFromSignaling(*snapshot))
+	return &state, nil
+}
+
 func (e *engine) joinVoiceChat(ctx context.Context, params JoinVoiceChatParams) (*Call, error) {
+	// Source of truth: WhatsApp.app ARM64 native wa-voip make_and_send_lobby_msg / handle_lobby_ack
+	// and whatsapp-rust facade.rs join_voice_chat_direct (<lobby/> -> <group_info> -> <preaccept> -> <accept>).
 	if err := e.requireRawCallAdapter(); err != nil {
 		return nil, err
 	}
@@ -133,37 +168,50 @@ func (e *engine) joinVoiceChat(ctx context.Context, params JoinVoiceChatParams) 
 	if self.IsEmpty() {
 		return nil, errors.New("meowcaller: no own LID on this session")
 	}
-	creator := self
-	if rawCreator := strings.TrimSpace(params.CallCreator); rawCreator != "" {
-		parsed, err := types.ParseJID(rawCreator)
-		if err != nil || parsed.IsEmpty() {
-			return nil, errors.New("meowcaller: invalid voice chat call creator")
-		}
-		creator = parsed
+	rawCreator := strings.TrimSpace(params.CallCreator)
+	if rawCreator == "" {
+		return nil, errors.New("meowcaller: voice chat call creator is required")
+	}
+	creator, err := types.ParseJID(rawCreator)
+	if err != nil || creator.IsEmpty() {
+		return nil, errors.New("meowcaller: invalid voice chat call creator")
 	}
 	groupJID, err := parseOptionalGroupJID(params.GroupJID)
 	if err != nil {
 		return nil, err
 	}
-	node, err := signaling.BuildVoiceChatAccept(signaling.VoiceChatAcceptParams{
-		CallID: callID, CallCreator: creator, GroupJID: groupJID,
-		Phash: params.Phash, RequestID: e.nextCallNodeID(),
-	})
+	requestID := e.nextCallNodeID()
+	lobbyNode, err := signaling.BuildLobby(callID, creator, false, requestID)
 	if err != nil {
 		return nil, err
+	}
+	response, err := e.requestCall(ctx, lobbyNode, requestID)
+	if err != nil {
+		return nil, fmt.Errorf("meowcaller: join voice chat lobby: %w", err)
+	}
+	snapshot, ok, err := signaling.ParseLobbyAck(response)
+	if err != nil {
+		return nil, fmt.Errorf("meowcaller: join voice chat lobby: %w", err)
+	}
+	if !ok || snapshot == nil {
+		return nil, errors.New("meowcaller: lobby ACK contained no group snapshot")
+	}
+	if groupJID.IsEmpty() && !snapshot.GroupJID.IsEmpty() {
+		groupJID = snapshot.GroupJID
 	}
 	call := &Call{
 		eng: e, id: callID, peer: creator, phase: CallPhaseConnecting,
 		lightweight: true, groupJID: groupJID,
 	}
 	e.mu.Lock()
+	delete(e.announcedVoiceChats, callID)
 	m := e.entry(callID)
 	m.call = call
 	m.selfLID = self.String()
 	m.peerLID = creator.String()
 	m.creator = creator
 	m.from = types.NewJID(callID, "call")
-	m.direction = CallDirectionOutgoing
+	m.direction = CallDirectionIncoming
 	m.group = true
 	m.lightweight = true
 	m.groupJID = groupJID
@@ -175,9 +223,25 @@ func (e *engine) joinVoiceChat(ctx context.Context, params JoinVoiceChatParams) 
 		Capability: append([]byte(nil), signaling.CapabilityOffer...),
 	}
 	e.mu.Unlock()
-	if err = e.transmitCallNode(ctx, node); err != nil {
+	e.applyGroupUpdate(groupCallUpdateFromSignaling(*snapshot))
+
+	preaccept, err := signaling.BuildActiveGroupPreaccept(callID, creator, e.nextCallNodeID(), false)
+	if err != nil {
 		e.finishCall(callID, "join_failed")
-		return nil, fmt.Errorf("meowcaller: join voice chat: %w", err)
+		return nil, fmt.Errorf("meowcaller: join voice chat preaccept: %w", err)
+	}
+	if err = e.transmitCallNode(ctx, preaccept); err != nil {
+		e.finishCall(callID, "join_failed")
+		return nil, fmt.Errorf("meowcaller: join voice chat preaccept: %w", err)
+	}
+	accept, err := signaling.BuildActiveGroupAccept(callID, creator, e.nextCallNodeID(), false)
+	if err != nil {
+		e.finishCall(callID, "join_failed")
+		return nil, fmt.Errorf("meowcaller: join voice chat accept: %w", err)
+	}
+	if err = e.transmitCallNode(ctx, accept); err != nil {
+		e.finishCall(callID, "join_failed")
+		return nil, fmt.Errorf("meowcaller: join voice chat accept: %w", err)
 	}
 	return call, nil
 }

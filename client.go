@@ -34,6 +34,21 @@ type Client struct {
 
 	mu             sync.Mutex
 	onIncomingCall func(*Call)
+	onVoiceChat    func(VoiceChatAnnouncement)
+}
+
+// VoiceChatAnnouncement is emitted when a non-joinable lightweight voice chat
+// wave/announcement offer arrives (Offer #1 of WhatsApp's two-offer flow). It
+// never enters the ringing-call slot: join directly with JoinOngoingVoiceChat
+// (which uses <lobby/> + <accept>) or wait for the joinable="1" invite offer.
+type VoiceChatAnnouncement struct {
+	CallID        string
+	CallCreator   types.JID
+	From          types.JID
+	GroupJID      types.JID
+	SilenceReason string
+	Phash         string
+	Participants  []GroupCallParticipant
 }
 
 // CallOptions controls media negotiated for an outbound call.
@@ -163,7 +178,7 @@ func (c *Client) GroupCallByIDWithOptions(
 		if opts.Phash == "" {
 			opts.Phash = groupVoiceChatPhash(info.Participants, selfIDs)
 		}
-		if opts.PhashOnly || (len(targets) > 31 && opts.Phash != "") {
+		if opts.PhashOnly || opts.Phash != "" {
 			if opts.Phash == "" {
 				return nil, errors.New("meowcaller: phash-only voice chat requires member LIDs")
 			}
@@ -207,13 +222,38 @@ func (c *Client) StartVoiceChatWithOptions(
 }
 
 // JoinOngoingVoiceChat joins an active lightweight group voice chat. If an
-// incoming offer for params.CallID is already ringing locally, it answers that
-// call directly; otherwise it sends an audio-only group accept to join.
+// incoming joinable offer for params.CallID is already ringing locally, it
+// answers that call directly; otherwise it enters via <lobby/> and follows
+// with audio-only <preaccept>/<accept> once the lobby ACK returns <group_info>.
 func (c *Client) JoinOngoingVoiceChat(ctx context.Context, params JoinVoiceChatParams) (*Call, error) {
 	if c == nil || c.eng == nil {
 		return nil, errors.New("meowcaller: call signaling is unavailable")
 	}
 	return c.eng.joinVoiceChat(ctx, params)
+}
+
+// QueryVoiceChatLobby queries an ongoing voice chat or group call roster via
+// <lobby query="1"/> without joining it.
+func (c *Client) QueryVoiceChatLobby(ctx context.Context, callID, callCreator string) (*GroupCallState, error) {
+	if c == nil || c.eng == nil {
+		return nil, errors.New("meowcaller: call signaling is unavailable")
+	}
+	return c.eng.queryVoiceChatLobby(ctx, callID, callCreator)
+}
+
+// OnVoiceChat registers a listener for non-joinable lightweight voice-chat
+// wave/announcement offers (Offer #1). These do not ring or trigger
+// OnIncomingCall.
+func (c *Client) OnVoiceChat(fn func(VoiceChatAnnouncement)) {
+	c.mu.Lock()
+	c.onVoiceChat = fn
+	c.mu.Unlock()
+}
+
+func (c *Client) voiceChatHandler() func(VoiceChatAnnouncement) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.onVoiceChat
 }
 
 func groupVoiceChatPhash(participants []types.GroupParticipant, self []types.JID) string {

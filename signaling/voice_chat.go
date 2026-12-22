@@ -121,6 +121,24 @@ func ParseOfferMetadata(offer *waBinary.Node) OfferMetadata {
 	return meta
 }
 
+// IsAnnouncementOffer reports whether an incoming <offer> is a non-joinable
+// lightweight voice-chat wave/announcement offer (Offer #1 in WhatsApp's
+// two-offer voice chat flow). Calling <preaccept>/<accept> on an announcement
+// offer earns error="403"; callers must surface it without ringing and wait
+// for either the joinable="1" invite offer or join via <lobby/>.
+//
+// Source of truth: live verification (Baileys#3281) and WhatsApp.app native
+// wa-voip disassembly.
+func (m OfferMetadata) IsAnnouncementOffer() bool {
+	return !m.Joinable && (m.Lightweight || IsVoiceChatSilenceReason(m.SilenceReason))
+}
+
+// IsVoiceChatWaveOffer reports whether an incoming <offer> node is a
+// non-joinable lightweight voice-chat wave/announcement offer.
+func IsVoiceChatWaveOffer(offer *waBinary.Node) bool {
+	return ParseOfferMetadata(offer).IsAnnouncementOffer()
+}
+
 // OfferUsesAckInsteadOfReceipt reports whether an incoming <offer> carries a
 // non-empty <silence reason="..."/> child and must be acknowledged with a
 // normal <ack> rather than an offer <receipt>.
@@ -298,4 +316,40 @@ func BuildCancelOffer(callID string, to, callCreator types.JID, destinations []t
 		Content: []waBinary.Node{destinationTo(destinations)},
 	}
 	return callWrap(to, &requestID, action), nil
+}
+
+// BuildLobby builds <call to="{callId}@call" id="{requestId}"><lobby call-id="{callId}" call-creator="{creator}" [query="1"]/></call>.
+//
+// With query=false, enters the lobby of an ongoing voice chat / group call
+// without waiting for a manual ring; with query=true, inspects the current
+// roster without joining.
+//
+// Source of truth: WhatsApp.app ARM64 native wa-voip serialize_lobby (0x104ccd194).
+func BuildLobby(callID string, creator types.JID, query bool, requestID string) (waBinary.Node, error) {
+	if callID == "" || creator.IsEmpty() || requestID == "" {
+		return waBinary.Node{}, fmt.Errorf("signaling: build lobby: incomplete identity")
+	}
+	attrs := waBinary.Attrs{
+		"call-id":      callID,
+		"call-creator": creator,
+	}
+	if query {
+		attrs["query"] = "1"
+	}
+	action := waBinary.Node{Tag: "lobby", Attrs: attrs}
+	return callWrap(types.NewJID(callID, "call"), &requestID, action), nil
+}
+
+// ParseLobbyAck parses <ack class="call" type="lobby"><group_info .../></ack>
+// returned by the server for a <lobby/> or <lobby query="1"/> request.
+//
+// Source of truth: WhatsApp.app ARM64 native wa-voip handle_lobby_ack.
+func ParseLobbyAck(node *waBinary.Node) (*GroupCallUpdate, bool, error) {
+	if err := validateCallLinkAckEnvelope(node, "lobby"); err != nil {
+		return nil, false, err
+	}
+	if errCode := node.AttrGetter().OptionalString("error"); errCode != "" {
+		return nil, false, fmt.Errorf("signaling: lobby failed with error %s", errCode)
+	}
+	return ParseInitialGroupCallAck(node)
 }
