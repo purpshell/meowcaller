@@ -108,6 +108,27 @@ func (c *Client) previewCallLinkWithAction(
 	}, nil
 }
 
+// EditCallLink updates a call link's media type and waiting-room setting
+// (<link_edit token="..." media="..." waiting_room_enabled="0|1"/>).
+func (c *Client) EditCallLink(
+	ctx context.Context,
+	tokenOrURL string,
+	opts CallLinkOptions,
+) (CallLink, error) {
+	if c == nil || c.eng == nil {
+		return CallLink{}, errors.New("meowcaller: call-link signaling is unavailable")
+	}
+	token, err := normalizeCallLinkToken(tokenOrURL)
+	if err != nil {
+		return CallLink{}, err
+	}
+	link, err := c.eng.editPublicCallLink(ctx, token, selectedCallLinkMedia(opts), opts.ApprovalRequired)
+	if err != nil {
+		return CallLink{}, err
+	}
+	return publicCallLink(link.Token, link.Media), nil
+}
+
 // SetCallLinkApprovalRequired toggles waiting-room approval on a call link
 // before or outside an active call.
 func (c *Client) SetCallLinkApprovalRequired(

@@ -122,6 +122,7 @@ type engineCall struct {
 	lightweight       bool
 	silenceReason     string
 	groupJID          types.JID
+	phash             string
 	groupUpdate       *groupCallUpdate
 	groupReceivers    *participantReceiveRegistry
 	groupRawEpoch     []byte
@@ -769,6 +770,7 @@ func (e *engine) onGroupOffer(ev *events.CallOffer, update groupCallUpdate) {
 	m.lightweight = lightweight
 	m.silenceReason = silenceReason
 	m.groupJID = groupJID
+	m.phash = meta.Phash
 	m.localVideo = isVideo
 	m.remoteVideo = isVideo
 	creator := m.creator

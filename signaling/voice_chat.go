@@ -110,6 +110,11 @@ func ParseOfferMetadata(offer *waBinary.Node) OfferMetadata {
 		HasVideo:    OfferHasVideo(offer),
 		Phash:       attrs.OptionalString("phash"),
 	}
+	if groupInfo, ok := offer.GetOptionalChildByTag("group_info"); ok {
+		if phash := strings.TrimSpace(groupInfo.AttrGetter().OptionalString("phash")); phash != "" {
+			meta.Phash = phash
+		}
+	}
 	if silence, ok := offer.GetOptionalChildByTag("silence"); ok {
 		meta.SilenceReason = strings.TrimSpace(silence.AttrGetter().OptionalString("reason"))
 	}
@@ -205,4 +210,92 @@ func BuildVoiceChatAccept(params VoiceChatAcceptParams) (waBinary.Node, error) {
 		accept.Content = []waBinary.Node{action}
 	}
 	return accept, nil
+}
+
+// WaveAllOfferParams are the wire inputs for a group-wide voice-chat wave
+// (<silence reason="vc_wave_all"/>) addressed to {callId}@call.
+//
+// Source of truth: WhatsApp macOS native wa-voip in_call_actions.cc
+// (wa_call_wave_internal -> make_and_send_offer with silence_reason = 8).
+type WaveAllOfferParams struct {
+	CallID       string
+	CallCreator  types.JID
+	GroupJID     types.JID
+	Phash        string
+	Participants []GroupCallParticipant
+}
+
+// BuildWaveAllOffer builds the group-wide voice-chat wave offer stanza:
+// <call to="{callId}@call"><offer call-id="..." call-creator="..." group-jid="{groupJid}" lightweight="1">
+// <audio .../><net medium="3"/><group_info [phash="1:..."]>...</group_info><silence reason="vc_wave_all"/></offer></call>
+func BuildWaveAllOffer(params WaveAllOfferParams) (waBinary.Node, error) {
+	if params.CallID == "" || params.CallCreator.IsEmpty() {
+		return waBinary.Node{}, fmt.Errorf("signaling: build wave all offer: call ID and call creator are required")
+	}
+	if params.GroupJID.IsEmpty() || params.GroupJID.Server != types.GroupServer {
+		return waBinary.Node{}, fmt.Errorf("signaling: build wave all offer: group JID is required")
+	}
+	if len(params.Participants) == 0 {
+		return waBinary.Node{}, fmt.Errorf("signaling: build wave all offer: at least one participant (self) is required")
+	}
+	users, err := buildGroupUsers(params.Participants, params.CallCreator, false)
+	if err != nil {
+		return waBinary.Node{}, err
+	}
+	groupInfo := waBinary.Node{Tag: "group_info", Content: users}
+	if phash := strings.TrimSpace(params.Phash); phash != "" {
+		groupInfo.Attrs = waBinary.Attrs{"phash": phash}
+	}
+	children := []waBinary.Node{
+		audioOpus("8000"),
+		audioOpus("16000"),
+		{Tag: "net", Attrs: waBinary.Attrs{"medium": "3"}},
+		groupInfo,
+		{Tag: "silence", Attrs: waBinary.Attrs{"reason": SilenceReasonVCWaveAll}},
+	}
+	offer := offerAction("offer", params.CallID, params.CallCreator, children)
+	offer.Attrs["group-jid"] = params.GroupJID
+	offer.Attrs["lightweight"] = "1"
+	return callWrap(types.NewJID(params.CallID, "call"), nil, offer), nil
+}
+
+// BuildRemoveUser builds the group call kick/remove stanza:
+// <call to="{callId}@call" id="..."><remove_user call-id="..." call-creator="..." jid="{userJid}"/></call>
+//
+// Source of truth: WhatsApp macOS native wa-voip serialize_remove_user.
+func BuildRemoveUser(callID string, callCreator, target types.JID, requestID string) (waBinary.Node, error) {
+	if callID == "" || callCreator.IsEmpty() || target.IsEmpty() || requestID == "" {
+		return waBinary.Node{}, fmt.Errorf("signaling: build remove_user: incomplete identity")
+	}
+	action := waBinary.Node{
+		Tag: "remove_user",
+		Attrs: waBinary.Attrs{
+			"call-id":      callID,
+			"call-creator": callCreator,
+			"jid":          target.ToNonAD(),
+		},
+	}
+	return callWrap(types.NewJID(callID, "call"), &requestID, action), nil
+}
+
+// BuildCancelOffer builds the cancel-invite stanza for an unanswered invite:
+// <call to="{targetJid}" id="..."><cancel_offer call-id="..." call-creator="..."><destination><to jid="..."/></destination></cancel_offer></call>
+//
+// Source of truth: WhatsApp macOS native wa-voip serialize_cancel_offer.
+func BuildCancelOffer(callID string, to, callCreator types.JID, destinations []types.JID, requestID string) (waBinary.Node, error) {
+	if callID == "" || to.IsEmpty() || callCreator.IsEmpty() || requestID == "" {
+		return waBinary.Node{}, fmt.Errorf("signaling: build cancel_offer: incomplete identity")
+	}
+	if len(destinations) == 0 {
+		return waBinary.Node{}, fmt.Errorf("signaling: build cancel_offer: at least one destination device is required")
+	}
+	action := waBinary.Node{
+		Tag: "cancel_offer",
+		Attrs: waBinary.Attrs{
+			"call-id":      callID,
+			"call-creator": callCreator,
+		},
+		Content: []waBinary.Node{destinationTo(destinations)},
+	}
+	return callWrap(to, &requestID, action), nil
 }

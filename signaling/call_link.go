@@ -158,6 +158,63 @@ func BuildCallLinkQueryWithAction(
 	})
 }
 
+// BuildCallLinkEdit builds the call-link edit RPC:
+// <call to="call" id="..."><link_edit token="{token}" media="audio|video" waiting_room_enabled="0|1"/></call>
+//
+// Source of truth: WhatsApp macOS native wa-voip serialize_link_edit.
+func BuildCallLinkEdit(
+	token string,
+	media CallLinkMedia,
+	waitingRoomEnabled bool,
+	requestID string,
+) (waBinary.Node, error) {
+	if strings.TrimSpace(token) == "" {
+		return waBinary.Node{}, fmt.Errorf("signaling: call-link token is required")
+	}
+	if err := validateCallLinkMedia(media); err != nil {
+		return waBinary.Node{}, err
+	}
+	value := "0"
+	if waitingRoomEnabled {
+		value = "1"
+	}
+	return buildCallServiceRequest(requestID, waBinary.Node{
+		Tag: "link_edit",
+		Attrs: waBinary.Attrs{
+			"token":                token,
+			"media":                string(media),
+			"waiting_room_enabled": value,
+		},
+	})
+}
+
+// ParseCallLinkEditAck parses a link_edit ACK.
+func ParseCallLinkEditAck(node *waBinary.Node) (*CallLink, error) {
+	if err := validateCallLinkAckEnvelope(node, "link_edit"); err != nil {
+		return nil, err
+	}
+	if errCode := node.AttrGetter().OptionalString("error"); errCode != "" {
+		return nil, fmt.Errorf("signaling: link_edit failed with error %s", errCode)
+	}
+	child, ok := node.GetOptionalChildByTag("link_edit")
+	if !ok {
+		return &CallLink{}, nil
+	}
+	attrs := child.AttrGetter()
+	media, err := parseCallLinkMedia(attrs.String("media"))
+	if err != nil {
+		return nil, err
+	}
+	link := &CallLink{Token: attrs.String("token"), Media: media}
+	if err = attrs.Error(); err != nil {
+		return nil, fmt.Errorf("signaling: parse link_edit ACK: %w", err)
+	}
+	if link.Token == "" {
+		return nil, fmt.Errorf("signaling: parse link_edit ACK: missing token")
+	}
+	return link, nil
+}
+
 // BuildCallLinkWaitingRoomToggle builds the link-level waiting-room toggle RPC
 // sent to the "call" domain JID before or outside an active call.
 //
@@ -299,6 +356,44 @@ func BuildWaitingRoomAdmit(callID string, creator, user types.JID, requestID str
 	// Source of truth: https://github.com/tulir/whatsmeow/blob/3775fbadf88fdf44ada62ae5c5db5d7cc6f26259/voip/call_link.go#L157-L171
 	return buildWaitingRoomRequest("waiting_room_admit", callID, creator, requestID, nil,
 		[]waBinary.Node{{Tag: "user", Attrs: waBinary.Attrs{"jid": user}}})
+}
+
+// BuildWaitingRoomAdmitMany admits multiple pending users in a single
+// <waiting_room_admit> stanza with multiple <user jid="..."/> children.
+//
+// Source of truth: WhatsApp macOS native wa-voip serialize_waiting_room_admit.
+func BuildWaitingRoomAdmitMany(callID string, creator types.JID, users []types.JID, requestID string) (waBinary.Node, error) {
+	if callID == "" || creator.IsEmpty() || requestID == "" || len(users) == 0 {
+		return waBinary.Node{}, fmt.Errorf("signaling: build waiting_room_admit: incomplete identity or empty users")
+	}
+	children := make([]waBinary.Node, 0, len(users))
+	seen := make(map[types.JID]struct{}, len(users))
+	for _, user := range users {
+		user = user.ToNonAD()
+		if user.IsEmpty() {
+			continue
+		}
+		if _, dup := seen[user]; dup {
+			continue
+		}
+		seen[user] = struct{}{}
+		children = append(children, waBinary.Node{Tag: "user", Attrs: waBinary.Attrs{"jid": user}})
+	}
+	if len(children) == 0 {
+		return waBinary.Node{}, fmt.Errorf("signaling: build waiting_room_admit: no valid user JIDs")
+	}
+	return buildWaitingRoomRequest("waiting_room_admit", callID, creator, requestID, nil, children), nil
+}
+
+// BuildWaitingRoomLeave leaves a call-link waiting room before admission:
+// <call to="{callId}@call" id="..."><waiting_room_leave call-id="..." call-creator="..."/></call>
+//
+// Source of truth: WhatsApp macOS native wa-voip serialize_waiting_room_leave.
+func BuildWaitingRoomLeave(callID string, creator types.JID, requestID string) (waBinary.Node, error) {
+	if callID == "" || creator.IsEmpty() || requestID == "" {
+		return waBinary.Node{}, fmt.Errorf("signaling: build waiting_room_leave: incomplete identity")
+	}
+	return buildWaitingRoomRequest("waiting_room_leave", callID, creator, requestID, nil, nil), nil
 }
 
 // BuildWaitingRoomDeny denies one pending user.

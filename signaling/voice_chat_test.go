@@ -106,24 +106,32 @@ func TestBuildInitialGroupOfferLightweight(t *testing.T) {
 	if offer.AttrGetter().JID("group-jid") != groupJID {
 		t.Fatalf("group-jid = %s, want %s", offer.AttrGetter().JID("group-jid"), groupJID)
 	}
-	if offer.AttrGetter().String("phash") != "1:abcdefgh" {
-		t.Fatalf("phash = %q, want 1:abcdefgh", offer.AttrGetter().String("phash"))
+	gi, hasGI := offer.GetOptionalChildByTag("group_info")
+	if !hasGI || gi.AttrGetter().String("phash") != "1:abcdefgh" {
+		t.Fatalf("group_info phash = %+v, want 1:abcdefgh", gi)
+	}
+	if offer.AttrGetter().OptionalString("phash") != "" {
+		t.Fatalf("phash should be on <group_info>, not <offer>: %+v", offer)
 	}
 	if OfferHasVideo(&offer) {
 		t.Fatal("lightweight offer must not include <video>")
 	}
 
-	// Phash-only lightweight offer (0 participants)
+	// Phash-only lightweight offer (self-only in <group_info phash="1:..."/>)
+	selfOnly := []GroupCallParticipant{
+		{JID: creator.ToNonAD(), Devices: []GroupCallDevice{{JID: creator, CapabilityVersion: 1, Capability: CapabilityOffer}}},
+	}
 	phashNode, err := BuildInitialGroupOffer(InitialGroupOfferParams{
 		CallID: "VC-2", CallCreator: creator, GroupJID: groupJID,
-		Lightweight: true, Phash: "1:abcdefgh",
+		Participants: selfOnly, Lightweight: true, Phash: "1:abcdefgh",
 	})
 	if err != nil {
 		t.Fatalf("BuildInitialGroupOffer phash-only: %v", err)
 	}
 	phashOffer := phashNode.GetChildren()[0]
-	if _, hasGroupInfo := phashOffer.GetOptionalChildByTag("group_info"); hasGroupInfo {
-		t.Fatal("phash-only lightweight offer should omit empty <group_info>")
+	phashGI, hasGroupInfo := phashOffer.GetOptionalChildByTag("group_info")
+	if !hasGroupInfo || phashGI.AttrGetter().String("phash") != "1:abcdefgh" || len(phashGI.GetChildren()) != 1 {
+		t.Fatalf("phash-only <group_info> = %+v, want self-only with phash", phashGI)
 	}
 
 	// 40-participant (33+) lightweight offer succeeds with no upper cap
@@ -284,5 +292,121 @@ func TestParseStandaloneRaiseHand(t *testing.T) {
 	raised, err := ParseRaiseHand(node)
 	if err != nil || !raised {
 		t.Fatalf("ParseRaiseHand standalone = (%v, %v), want (true, nil)", raised, err)
+	}
+}
+
+func TestNativeParityStanzas(t *testing.T) {
+	creator := types.JID{User: "100", Device: 1, Server: types.HiddenUserServer}
+	peerDev := types.JID{User: "200", Device: 2, Server: types.HiddenUserServer}
+	peerUser := peerDev.ToNonAD()
+	groupJID := types.NewJID("120363000000000099", types.GroupServer)
+
+	// Wave All offer
+	waveAll, err := BuildWaveAllOffer(WaveAllOfferParams{
+		CallID:      "VC-ALL",
+		CallCreator: creator,
+		GroupJID:    groupJID,
+		Phash:       "1:phashval",
+		Participants: []GroupCallParticipant{
+			{JID: creator.ToNonAD(), State: "connected", Devices: []GroupCallDevice{{JID: creator}}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("BuildWaveAllOffer: %v", err)
+	}
+	if waveAll.AttrGetter().JID("to") != types.NewJID("VC-ALL", "call") {
+		t.Fatalf("waveAll to = %s", waveAll.AttrGetter().JID("to"))
+	}
+	waveOffer := waveAll.GetChildren()[0]
+	meta := ParseOfferMetadata(&waveOffer)
+	if !meta.Lightweight || meta.GroupJID != groupJID || meta.Phash != "1:phashval" || meta.SilenceReason != SilenceReasonVCWaveAll || meta.HasVideo {
+		t.Fatalf("waveAll meta = %+v", meta)
+	}
+	netNode, hasNet := waveOffer.GetOptionalChildByTag("net")
+	if !hasNet || netNode.AttrGetter().String("medium") != "3" {
+		t.Fatalf("waveAll net = %+v", netNode)
+	}
+
+	// Mute peer request
+	muteReq, err := BuildMutePeerRequest("CALL-1", peerDev, creator, "REQ-M1")
+	if err != nil {
+		t.Fatalf("BuildMutePeerRequest: %v", err)
+	}
+	if muteReq.AttrGetter().JID("to") != peerDev || muteReq.AttrGetter().String("id") != "REQ-M1" {
+		t.Fatalf("muteReq envelope = %+v", muteReq)
+	}
+	muteChild := muteReq.GetChildren()[0]
+	if muteChild.Tag != "mute_v2" || muteChild.AttrGetter().String("request-state") != "1" || muteChild.AttrGetter().String("call-id") != "CALL-1" {
+		t.Fatalf("muteReq child = %+v", muteChild)
+	}
+
+	// Remove user
+	rmNode, err := BuildRemoveUser("CALL-1", creator, peerDev, "REQ-R1")
+	if err != nil {
+		t.Fatalf("BuildRemoveUser: %v", err)
+	}
+	if rmNode.AttrGetter().JID("to") != types.NewJID("CALL-1", "call") || rmNode.AttrGetter().String("id") != "REQ-R1" {
+		t.Fatalf("remove_user envelope = %+v", rmNode)
+	}
+	rmChild := rmNode.GetChildren()[0]
+	if rmChild.Tag != "remove_user" || rmChild.AttrGetter().JID("jid") != peerUser {
+		t.Fatalf("remove_user child = %+v", rmChild)
+	}
+
+	// Cancel offer
+	cancelNode, err := BuildCancelOffer("CALL-1", peerUser, creator, []types.JID{peerDev}, "REQ-C1")
+	if err != nil {
+		t.Fatalf("BuildCancelOffer: %v", err)
+	}
+	if cancelNode.AttrGetter().JID("to") != peerUser || cancelNode.AttrGetter().String("id") != "REQ-C1" {
+		t.Fatalf("cancel_offer envelope = %+v", cancelNode)
+	}
+	cancelChild := cancelNode.GetChildren()[0]
+	dest, hasDest := cancelChild.GetOptionalChildByTag("destination")
+	if cancelChild.Tag != "cancel_offer" || !hasDest || len(dest.GetChildren()) != 1 || dest.GetChildren()[0].AttrGetter().JID("jid") != peerDev {
+		t.Fatalf("cancel_offer child = %+v", cancelChild)
+	}
+
+	// Waiting room leave
+	leaveNode, err := BuildWaitingRoomLeave("CALL-1", creator, "REQ-L1")
+	if err != nil {
+		t.Fatalf("BuildWaitingRoomLeave: %v", err)
+	}
+	if leaveNode.AttrGetter().JID("to") != types.NewJID("CALL-1", "call") || leaveNode.GetChildren()[0].Tag != "waiting_room_leave" {
+		t.Fatalf("waiting_room_leave = %+v", leaveNode)
+	}
+
+	// Waiting room admit many (single stanza with multiple <user jid="..."/>)
+	u2 := types.NewJID("300", types.HiddenUserServer)
+	admitMany, err := BuildWaitingRoomAdmitMany("CALL-1", creator, []types.JID{peerUser, u2, peerUser}, "REQ-A1")
+	if err != nil {
+		t.Fatalf("BuildWaitingRoomAdmitMany: %v", err)
+	}
+	admitChild := admitMany.GetChildren()[0]
+	if admitChild.Tag != "waiting_room_admit" || len(admitChild.GetChildren()) != 2 {
+		t.Fatalf("admitMany child = %+v, want 2 deduplicated <user> children", admitChild)
+	}
+
+	// Call link edit
+	editNode, err := BuildCallLinkEdit("TOK99", CallLinkMediaVideo, true, "REQ-E1")
+	if err != nil {
+		t.Fatalf("BuildCallLinkEdit: %v", err)
+	}
+	editChild := editNode.GetChildren()[0]
+	if editNode.AttrGetter().JID("to") != types.NewJID("", "call") ||
+		editChild.Tag != "link_edit" ||
+		editChild.AttrGetter().String("token") != "TOK99" ||
+		editChild.AttrGetter().String("media") != "video" ||
+		editChild.AttrGetter().String("waiting_room_enabled") != "1" {
+		t.Fatalf("link_edit = %+v", editNode)
+	}
+	editAck := &waBinary.Node{
+		Tag:     "ack",
+		Attrs:   waBinary.Attrs{"class": "call", "type": "link_edit", "id": "REQ-E1"},
+		Content: []waBinary.Node{{Tag: "link_edit", Attrs: waBinary.Attrs{"token": "TOK99", "media": "video"}}},
+	}
+	edited, err := ParseCallLinkEditAck(editAck)
+	if err != nil || edited.Token != "TOK99" || edited.Media != CallLinkMediaVideo {
+		t.Fatalf("ParseCallLinkEditAck = (%+v, %v)", edited, err)
 	}
 }

@@ -228,8 +228,8 @@ func BuildInitialGroupOffer(params InitialGroupOfferParams) (waBinary.Node, erro
 		if params.GroupJID.IsEmpty() || params.GroupJID.Server != types.GroupServer {
 			return waBinary.Node{}, fmt.Errorf("signaling: build initial group offer: lightweight voice chat requires a group JID")
 		}
-		if len(params.Participants) < 2 && params.Phash == "" {
-			return waBinary.Node{}, fmt.Errorf("signaling: build initial group offer: lightweight voice chat requires participants or phash")
+		if len(params.Participants) == 0 || (len(params.Participants) < 2 && params.Phash == "") {
+			return waBinary.Node{}, fmt.Errorf("signaling: build initial group offer: lightweight voice chat requires participants or self with phash")
 		}
 	} else if len(params.Participants) < 3 {
 		return waBinary.Node{}, fmt.Errorf("signaling: build initial group offer: self and at least two remote participants are required")
@@ -239,22 +239,22 @@ func BuildInitialGroupOffer(params InitialGroupOfferParams) (waBinary.Node, erro
 		children = append(children, groupVideoOfferNode())
 	}
 	children = append(children, waBinary.Node{Tag: "net", Attrs: waBinary.Attrs{"medium": "3"}})
-	if len(params.Participants) > 0 {
-		users, err := buildGroupUsers(params.Participants, params.CallCreator, params.Video)
-		if err != nil {
-			return waBinary.Node{}, err
-		}
-		children = append(children, waBinary.Node{Tag: "group_info", Content: users})
+	users, err := buildGroupUsers(params.Participants, params.CallCreator, params.Video)
+	if err != nil {
+		return waBinary.Node{}, err
 	}
+	groupInfo := waBinary.Node{Tag: "group_info", Content: users}
+	if params.Phash != "" {
+		// Source of truth: WhatsApp macOS native wa-voip; phash rides on <group_info phash="1:..."/>.
+		groupInfo.Attrs = waBinary.Attrs{"phash": params.Phash}
+	}
+	children = append(children, groupInfo)
 	offer := offerAction("offer", params.CallID, params.CallCreator, children)
 	if !params.GroupJID.IsEmpty() {
 		offer.Attrs["group-jid"] = params.GroupJID
 	}
 	if params.Lightweight {
 		offer.Attrs["lightweight"] = "1"
-	}
-	if params.Phash != "" {
-		offer.Attrs["phash"] = params.Phash
 	}
 	return callWrap(types.NewJID(params.CallID, "call"), nil, offer), nil
 }

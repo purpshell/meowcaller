@@ -42,6 +42,14 @@ func (e *engine) placeGroupCall(
 		if phash == "" {
 			return nil, errors.New("meowcaller: phash-only voice chat requires a phash")
 		}
+		participants = []signaling.GroupCallParticipant{{
+			JID: self.ToNonAD(),
+			Devices: []signaling.GroupCallDevice{{
+				JID:               self,
+				CapabilityVersion: 1,
+				Capability:        append([]byte(nil), signaling.CapabilityOffer...),
+			}},
+		}}
 	} else {
 		selected, err = e.resolveGroupTargets(ctx, targets, self, opts.Lightweight)
 		if err != nil {
@@ -86,6 +94,7 @@ func (e *engine) placeGroupCall(
 	m.group = true
 	m.lightweight = opts.Lightweight
 	m.groupJID = groupJID
+	m.phash = phash
 	m.localVideo = opts.Video
 	m.remoteVideo = opts.Video
 	m.inviteSelfDevice = groupCallDevice{
@@ -158,6 +167,7 @@ func (e *engine) joinVoiceChat(ctx context.Context, params JoinVoiceChatParams) 
 	m.group = true
 	m.lightweight = true
 	m.groupJID = groupJID
+	m.phash = strings.TrimSpace(params.Phash)
 	m.localVideo = false
 	m.remoteVideo = false
 	m.inviteSelfDevice = groupCallDevice{
@@ -270,24 +280,30 @@ func (e *engine) waveParticipant(ctx context.Context, callID, target string) err
 }
 
 func (e *engine) waveAll(ctx context.Context, callID string) error {
+	// Source of truth: WhatsApp macOS native wa-voip in_call_actions.cc
+	// (wa_call_wave_internal -> make_and_send_offer with silence_reason = 8).
 	if err := e.requireRawCallAdapter(); err != nil {
 		return err
 	}
-	_, participants, _, err := e.groupInviteRoster(callID)
+	creator, groupJID, phash, connected, err := e.waveRoster(callID)
 	if err != nil {
 		return err
 	}
-	self := e.c.wa.Store.GetLID().ToNonAD()
-	var errs []error
-	for _, participant := range participants {
-		if participant.State == "connected" || participant.JID.ToNonAD() == self {
-			continue
-		}
-		if sendErr := e.sendWaveToTarget(ctx, callID, participant.JID.ToNonAD().String(), signaling.SilenceReasonVCWaveAll); sendErr != nil {
-			errs = append(errs, sendErr)
-		}
+	node, err := signaling.BuildWaveAllOffer(signaling.WaveAllOfferParams{
+		CallID:       callID,
+		CallCreator:  creator,
+		GroupJID:     groupJID,
+		Phash:        phash,
+		Participants: connected,
+	})
+	if err != nil {
+		return err
 	}
-	return errors.Join(errs...)
+	node.Attrs["id"] = e.nextCallNodeID()
+	if err = e.transmitCallNode(ctx, node); err != nil {
+		return fmt.Errorf("meowcaller: wave all: %w", err)
+	}
+	return nil
 }
 
 func (e *engine) sendWaveToTarget(ctx context.Context, callID, target, silenceReason string) error {
@@ -303,21 +319,14 @@ func (e *engine) sendWaveToTarget(ctx context.Context, callID, target, silenceRe
 	if targetLID == self.ToNonAD() {
 		return errors.New("meowcaller: cannot wave at this client")
 	}
-	creator, participants, _, err := e.groupInviteRoster(callID)
+	creator, _, _, connected, err := e.waveRoster(callID)
 	if err != nil {
 		return err
 	}
-	connected := make([]signaling.GroupCallParticipant, 0, len(participants))
-	for _, participant := range participants {
-		if participant.JID.ToNonAD() == targetLID && participant.State == "connected" {
+	for _, participant := range connected {
+		if participant.JID.ToNonAD() == targetLID {
 			return errors.New("meowcaller: participant is already connected")
 		}
-		if participant.State == "connected" {
-			connected = append(connected, participant)
-		}
-	}
-	if len(connected) == 0 {
-		return errors.New("meowcaller: group call has no connected participant roster")
 	}
 	targetDevices, err := e.discoverTargetDevices(ctx, targetLID)
 	if err != nil {
@@ -340,6 +349,195 @@ func (e *engine) sendWaveToTarget(ctx context.Context, callID, target, silenceRe
 	if err = e.transmitCallNode(ctx, node); err != nil {
 		return fmt.Errorf("meowcaller: wave participant: %w", err)
 	}
+	return nil
+}
+
+func (e *engine) waveRoster(
+	callID string,
+) (types.JID, types.JID, string, []signaling.GroupCallParticipant, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	m := e.calls[callID]
+	if m == nil || m.call == nil || m.call.State() == CallPhaseEnded {
+		return types.EmptyJID, types.EmptyJID, "", nil, errors.New("meowcaller: call is not active")
+	}
+	if m.creator.IsEmpty() {
+		return types.EmptyJID, types.EmptyJID, "", nil, errors.New("meowcaller: call creator is unavailable")
+	}
+	var connected []signaling.GroupCallParticipant
+	if m.groupUpdate != nil {
+		for _, participant := range signalingParticipantsFromUpdate(*m.groupUpdate) {
+			if participant.State == "connected" && len(participant.Devices) > 0 {
+				connected = append(connected, participant)
+			}
+		}
+	}
+	if len(connected) == 0 {
+		self := e.c.wa.Store.GetLID()
+		if self.IsEmpty() {
+			return types.EmptyJID, types.EmptyJID, "", nil, errors.New("meowcaller: local call identity is unavailable")
+		}
+		selfDev := signalingDeviceFromInternal(m.inviteSelfDevice)
+		if selfDev.JID.IsEmpty() {
+			selfDev = signaling.GroupCallDevice{
+				JID: self, CapabilityVersion: 1,
+				Capability: append([]byte(nil), signaling.CapabilityOffer...),
+			}
+		}
+		connected = []signaling.GroupCallParticipant{{
+			JID: self.ToNonAD(), State: "connected",
+			Devices: []signaling.GroupCallDevice{selfDev},
+		}}
+	}
+	return m.creator, m.groupJID, m.phash, connected, nil
+}
+
+func (e *engine) requestPeerMute(ctx context.Context, callID, target string) error {
+	// Source of truth: WhatsApp macOS native wa-voip serialize_mute_v2.
+	if err := e.requireRawCallAdapter(); err != nil {
+		return err
+	}
+	targetLID, err := resolvePeerLID(ctx, e.c.wa, target)
+	if err != nil {
+		return err
+	}
+	targetLID = targetLID.ToNonAD()
+	self := e.c.wa.Store.GetLID()
+	if targetLID == self.ToNonAD() {
+		return errors.New("meowcaller: cannot request peer mute for this client")
+	}
+	creator, devices, err := e.activePeerDevices(ctx, callID, targetLID)
+	if err != nil {
+		return err
+	}
+	for _, device := range devices {
+		node, buildErr := signaling.BuildMutePeerRequest(callID, device, creator, e.nextCallNodeID())
+		if buildErr != nil {
+			return buildErr
+		}
+		if sendErr := e.transmitCallNode(ctx, node); sendErr != nil {
+			return fmt.Errorf("meowcaller: request peer mute: %w", sendErr)
+		}
+	}
+	return nil
+}
+
+func (e *engine) removeParticipant(ctx context.Context, callID, target string) error {
+	// Source of truth: WhatsApp macOS native wa-voip serialize_remove_user.
+	if err := e.requireRawCallAdapter(); err != nil {
+		return err
+	}
+	creator, err := e.callControlCreator(callID)
+	if err != nil {
+		return err
+	}
+	targetLID, err := resolvePeerLID(ctx, e.c.wa, target)
+	if err != nil {
+		return err
+	}
+	targetLID = targetLID.ToNonAD()
+	if targetLID == e.c.wa.Store.GetLID().ToNonAD() {
+		return errors.New("meowcaller: cannot remove this client; use Hangup instead")
+	}
+	node, err := signaling.BuildRemoveUser(callID, creator, targetLID, e.nextCallNodeID())
+	if err != nil {
+		return err
+	}
+	if err = e.transmitCallNode(ctx, node); err != nil {
+		return fmt.Errorf("meowcaller: remove participant: %w", err)
+	}
+	return nil
+}
+
+func (e *engine) cancelInvite(ctx context.Context, callID, target string) error {
+	// Source of truth: WhatsApp macOS native wa-voip serialize_cancel_offer.
+	if err := e.requireRawCallAdapter(); err != nil {
+		return err
+	}
+	creator, err := e.callControlCreator(callID)
+	if err != nil {
+		return err
+	}
+	targetLID, err := resolvePeerLID(ctx, e.c.wa, target)
+	if err != nil {
+		return err
+	}
+	targetLID = targetLID.ToNonAD()
+	_, devices, err := e.activePeerDevices(ctx, callID, targetLID)
+	if err != nil {
+		return err
+	}
+	node, err := signaling.BuildCancelOffer(callID, targetLID, creator, devices, e.nextCallNodeID())
+	if err != nil {
+		return err
+	}
+	if err = e.transmitCallNode(ctx, node); err != nil {
+		return fmt.Errorf("meowcaller: cancel invite: %w", err)
+	}
+	return nil
+}
+
+func (e *engine) activePeerDevices(ctx context.Context, callID string, targetLID types.JID) (types.JID, []types.JID, error) {
+	e.mu.Lock()
+	m := e.calls[callID]
+	if m == nil || m.call == nil || m.call.State() == CallPhaseEnded || m.creator.IsEmpty() {
+		e.mu.Unlock()
+		return types.EmptyJID, nil, errors.New("meowcaller: call is not active")
+	}
+	creator := m.creator
+	var devices []types.JID
+	if m.groupUpdate != nil {
+		for _, participant := range m.groupUpdate.Participants {
+			if participant.JID.ToNonAD() == targetLID {
+				for _, dev := range participant.Devices {
+					if !dev.JID.IsEmpty() {
+						devices = append(devices, dev.JID)
+					}
+				}
+			}
+		}
+	}
+	if len(devices) == 0 && !m.invitePeerDevice.JID.IsEmpty() && m.invitePeerDevice.JID.ToNonAD() == targetLID {
+		devices = append(devices, m.invitePeerDevice.JID)
+	}
+	e.mu.Unlock()
+	if len(devices) == 0 {
+		discovered, err := e.discoverTargetDevices(ctx, targetLID)
+		if err != nil {
+			return types.EmptyJID, nil, err
+		}
+		devices = discovered
+	}
+	return creator, devices, nil
+}
+
+func (e *engine) leaveWaitingRoom(ctx context.Context, callID string) error {
+	// Source of truth: WhatsApp macOS native wa-voip serialize_waiting_room_leave.
+	if err := e.requireRawCallAdapter(); err != nil {
+		return err
+	}
+	creator, err := e.callControlCreator(callID)
+	if err != nil {
+		return err
+	}
+	e.mu.Lock()
+	var cancelHeartbeat context.CancelFunc
+	if m := e.calls[callID]; m != nil {
+		cancelHeartbeat = m.waitingRoomCancel
+		m.waitingRoomCancel = nil
+	}
+	e.mu.Unlock()
+	if cancelHeartbeat != nil {
+		cancelHeartbeat()
+	}
+	node, err := signaling.BuildWaitingRoomLeave(callID, creator, e.nextCallNodeID())
+	if err != nil {
+		return err
+	}
+	if err = e.transmitCallNode(ctx, node); err != nil {
+		return fmt.Errorf("meowcaller: leave waiting room: %w", err)
+	}
+	e.finishCall(callID, "waiting_room_left")
 	return nil
 }
 
@@ -578,6 +776,40 @@ func (e *engine) previewPublicCallLink(
 	}, nil
 }
 
+func (e *engine) editPublicCallLink(
+	ctx context.Context,
+	token string,
+	media callLinkMedia,
+	waitingRoomEnabled bool,
+) (*callLinkCreateResult, error) {
+	// Source of truth: WhatsApp macOS native wa-voip serialize_link_edit.
+	if err := e.requireRawCallAdapter(); err != nil {
+		return nil, err
+	}
+	requestID := e.nextCallNodeID()
+	node, err := signaling.BuildCallLinkEdit(token, signaling.CallLinkMedia(media), waitingRoomEnabled, requestID)
+	if err != nil {
+		return nil, err
+	}
+	response, err := e.requestCall(ctx, node, requestID)
+	if err != nil {
+		return nil, fmt.Errorf("meowcaller: edit call link: %w", err)
+	}
+	link, err := signaling.ParseCallLinkEditAck(response)
+	if err != nil {
+		return nil, fmt.Errorf("meowcaller: edit call link: %w", err)
+	}
+	resToken := link.Token
+	if resToken == "" {
+		resToken = token
+	}
+	resMedia := callLinkMedia(link.Media)
+	if resMedia == "" {
+		resMedia = media
+	}
+	return &callLinkCreateResult{Token: resToken, Media: resMedia}, nil
+}
+
 func (e *engine) setCallLinkApprovalRequired(
 	ctx context.Context,
 	token string,
@@ -723,7 +955,13 @@ func (e *engine) controlWaitingParticipant(
 }
 
 func (e *engine) admitAllWaitingParticipants(ctx context.Context, callID string) error {
+	// Source of truth: WhatsApp macOS native wa-voip serialize_waiting_room_admit
+	// (single <waiting_room_admit> stanza carrying multiple <user jid="..."/> children).
 	if err := e.requireRawCallAdapter(); err != nil {
+		return err
+	}
+	creator, err := e.callControlCreator(callID)
+	if err != nil {
 		return err
 	}
 	e.mu.Lock()
@@ -740,15 +978,23 @@ func (e *engine) admitAllWaitingParticipants(ctx context.Context, callID string)
 	if !ok {
 		return nil
 	}
+	var users []types.JID
 	for _, user := range state.Users {
 		if user.State != "waiting_room_joined" && user.State != "pending" && user.State != "" {
 			continue
 		}
-		if err := e.controlWaitingParticipant(ctx, callID, user.JID.ToNonAD().String(), true); err != nil {
-			return err
+		if !user.JID.IsEmpty() {
+			users = append(users, user.JID.ToNonAD())
 		}
 	}
-	return nil
+	if len(users) == 0 {
+		return nil
+	}
+	node, err := signaling.BuildWaitingRoomAdmitMany(callID, creator, users, e.nextCallNodeID())
+	if err != nil {
+		return err
+	}
+	return e.requestWaitingRoomControl(ctx, node)
 }
 
 func (e *engine) setHandRaised(callID string, raised bool) error {

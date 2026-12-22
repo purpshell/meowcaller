@@ -393,10 +393,34 @@ func (c *Call) WaveParticipant(ctx context.Context, target string) error {
 	return c.eng.waveParticipant(ctx, c.id, target)
 }
 
-// WaveAll waves/greets every non-connected participant in the call roster with
-// <silence reason="vc_wave_all"/>.
+// WaveAll sends a group-wide voice-chat wave (<silence reason="vc_wave_all"/>)
+// addressed to {callId}@call (works in 33+ phash voice chats too).
 func (c *Call) WaveAll(ctx context.Context) error {
 	return c.eng.waveAll(ctx, c.id)
+}
+
+// RequestPeerMute requests that a remote participant mute their microphone
+// (<mute_v2 ... request-state="1"/>).
+func (c *Call) RequestPeerMute(ctx context.Context, target string) error {
+	return c.eng.requestPeerMute(ctx, c.id, target)
+}
+
+// RemoveParticipant removes/kicks a participant from an active group call
+// (<remove_user call-id="..." call-creator="..." jid="..."/>).
+func (c *Call) RemoveParticipant(ctx context.Context, target string) error {
+	return c.eng.removeParticipant(ctx, c.id, target)
+}
+
+// CancelInvite cancels an unanswered group-call invite
+// (<cancel_offer call-id="..." call-creator="..."><destination>...</destination></cancel_offer>).
+func (c *Call) CancelInvite(ctx context.Context, target string) error {
+	return c.eng.cancelInvite(ctx, c.id, target)
+}
+
+// LeaveWaitingRoom leaves a call-link waiting room before admission
+// (<waiting_room_leave call-id="..." call-creator="..."/>).
+func (c *Call) LeaveWaitingRoom(ctx context.Context) error {
+	return c.eng.leaveWaitingRoom(ctx, c.id)
 }
 
 // OnWave registers a listener fired when a voice-chat wave/greet offer arrives

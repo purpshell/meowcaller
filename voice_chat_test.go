@@ -76,6 +76,10 @@ func TestStartVoiceChat33PlusGroupUsesPhashAndVoiceOnly(t *testing.T) {
 	if !meta.Lightweight || meta.GroupJID != groupJID || meta.Phash == "" || meta.HasVideo {
 		t.Fatalf("voice chat offer metadata = %+v", meta)
 	}
+	gi, hasGI := offer.GetOptionalChildByTag("group_info")
+	if !hasGI || gi.AttrGetter().String("phash") != meta.Phash || len(gi.GetChildren()) != 1 {
+		t.Fatalf("33+ voice chat <group_info> = %+v, want self-only with phash", gi)
+	}
 
 	// Voice-only enforcement on active lightweight Call.
 	if err := call.StartVideo(); err == nil {
@@ -301,13 +305,22 @@ func TestAdmitAllParticipantsAndCallLinkWaitingRoomToggle(t *testing.T) {
 	if err := call.AdmitAllParticipants(context.Background()); err != nil {
 		t.Fatalf("AdmitAllParticipants: %v", err)
 	}
-	if len(requests) != 3 {
-		t.Fatalf("total requests = %d, want 3 (1 toggle + 2 admits)", len(requests))
+	if len(requests) != 2 {
+		t.Fatalf("total requests = %d, want 2 (1 toggle + 1 batched waiting_room_admit)", len(requests))
 	}
-	for _, req := range requests[1:] {
-		if req.GetChildren()[0].Tag != "waiting_room_admit" {
-			t.Fatalf("unexpected admit tag: %+v", req)
-		}
+	admitChild := requests[1].GetChildren()[0]
+	if admitChild.Tag != "waiting_room_admit" || len(admitChild.GetChildren()) != 2 {
+		t.Fatalf("admit all child = %+v, want single stanza with 2 <user> children", admitChild)
+	}
+
+	// EditCallLink sends <link_edit token="..." media="..." waiting_room_enabled="0|1"/>.
+	edited, err := c.EditCallLink(context.Background(), "https://call.whatsapp.com/voice/LINKTOK", CallLinkOptions{Video: true, ApprovalRequired: true})
+	if err != nil || edited.Token != "LINKTOK" || !edited.Video {
+		t.Fatalf("EditCallLink = (%+v, %v)", edited, err)
+	}
+	editChild := requests[2].GetChildren()[0]
+	if editChild.Tag != "link_edit" || editChild.AttrGetter().String("waiting_room_enabled") != "1" || editChild.AttrGetter().String("media") != "video" {
+		t.Fatalf("link_edit child = %+v", editChild)
 	}
 }
 
@@ -367,13 +380,16 @@ func TestWaveParticipantAndWaveAll(t *testing.T) {
 		return nil
 	}
 
-	call := &Call{eng: c.eng, id: "VC-WAVE", phase: CallPhaseActive, lightweight: true}
+	groupJID := types.NewJID("120363000000000040", types.GroupServer)
+	call := &Call{eng: c.eng, id: "VC-WAVE", phase: CallPhaseActive, lightweight: true, groupJID: groupJID}
 	c.eng.mu.Lock()
 	m := c.eng.entry("VC-WAVE")
 	m.call = call
 	m.creator = self
 	m.group = true
 	m.lightweight = true
+	m.groupJID = groupJID
+	m.phash = "1:wavephash"
 	m.groupUpdate = &groupCallUpdate{
 		CallID: "VC-WAVE", CallCreator: self, TransactionID: 2,
 		Participants: []groupCallParticipant{
@@ -402,19 +418,53 @@ func TestWaveParticipantAndWaveAll(t *testing.T) {
 		t.Fatal("expected error waving already-connected participant")
 	}
 
-	// WaveAll waves both non-connected participants (peerPending1 + peerPending2) with vc_wave_all.
+	// WaveAll sends a single group-wide offer to {callId}@call with phash on <group_info> and vc_wave_all.
 	sent = nil
 	if err := call.WaveAll(context.Background()); err != nil {
 		t.Fatalf("WaveAll: %v", err)
 	}
-	if len(sent) != 2 {
-		t.Fatalf("WaveAll sent %d nodes, want 2", len(sent))
+	if len(sent) != 1 {
+		t.Fatalf("WaveAll sent %d nodes, want 1 single stanza to {callId}@call", len(sent))
 	}
-	for i, node := range sent {
-		offer := node.GetChildren()[0]
-		meta := signaling.ParseOfferMetadata(&offer)
-		if !meta.Lightweight || meta.SilenceReason != signaling.SilenceReasonVCWaveAll || meta.HasVideo {
-			t.Fatalf("WaveAll[%d] offer meta = %+v", i, meta)
-		}
+	if sent[0].AttrGetter().JID("to") != types.NewJID("VC-WAVE", "call") {
+		t.Fatalf("WaveAll to = %s, want VC-WAVE@call", sent[0].AttrGetter().JID("to"))
+	}
+	allOffer := sent[0].GetChildren()[0]
+	allMeta := signaling.ParseOfferMetadata(&allOffer)
+	if !allMeta.Lightweight || allMeta.SilenceReason != signaling.SilenceReasonVCWaveAll || allMeta.GroupJID != groupJID || allMeta.Phash != "1:wavephash" || allMeta.HasVideo {
+		t.Fatalf("WaveAll offer meta = %+v", allMeta)
+	}
+
+	// RequestPeerMute, RemoveParticipant, CancelInvite, LeaveWaitingRoom
+	sent = nil
+	if err := call.RequestPeerMute(context.Background(), peerConnected.ToNonAD().String()); err != nil {
+		t.Fatalf("RequestPeerMute: %v", err)
+	}
+	if err := call.RemoveParticipant(context.Background(), peerConnected.ToNonAD().String()); err != nil {
+		t.Fatalf("RemoveParticipant: %v", err)
+	}
+	if err := call.CancelInvite(context.Background(), peerPending1.String()); err != nil {
+		t.Fatalf("CancelInvite: %v", err)
+	}
+	if err := call.LeaveWaitingRoom(context.Background()); err != nil {
+		t.Fatalf("LeaveWaitingRoom: %v", err)
+	}
+	if len(sent) != 4 {
+		t.Fatalf("parity actions sent %d stanzas, want 4", len(sent))
+	}
+	if sent[0].GetChildren()[0].Tag != "mute_v2" || sent[0].GetChildren()[0].AttrGetter().String("request-state") != "1" || sent[0].AttrGetter().JID("to") != peerConnected {
+		t.Fatalf("mute peer stanza = %+v", sent[0])
+	}
+	if sent[1].GetChildren()[0].Tag != "remove_user" || sent[1].GetChildren()[0].AttrGetter().JID("jid") != peerConnected.ToNonAD() || sent[1].AttrGetter().JID("to") != types.NewJID("VC-WAVE", "call") {
+		t.Fatalf("remove_user stanza = %+v", sent[1])
+	}
+	if sent[2].GetChildren()[0].Tag != "cancel_offer" || sent[2].AttrGetter().JID("to") != peerPending1 {
+		t.Fatalf("cancel_offer stanza = %+v", sent[2])
+	}
+	if sent[3].GetChildren()[0].Tag != "waiting_room_leave" || sent[3].AttrGetter().JID("to") != types.NewJID("VC-WAVE", "call") {
+		t.Fatalf("waiting_room_leave stanza = %+v", sent[3])
+	}
+	if call.State() != CallPhaseEnded {
+		t.Fatalf("LeaveWaitingRoom call phase = %v, want ended", call.State())
 	}
 }
