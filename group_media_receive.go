@@ -869,6 +869,15 @@ func (r *participantReceiveRegistry) DecodeAudio(packet []byte) (decodedParticip
 			Msg("participant audio failed authentication")
 		return decodedParticipantAudio{}, false
 	}
+	if header.PayloadType == rtp.RtpPayloadTypeOpusRED {
+		// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/ed12f359a086b28e807ba236f0977af1000859fe/wacore/src/voip/mlow/red.rs#L32-L95
+		frames, err := mlow.DepackSplitRed(payload, r.log)
+		if err != nil {
+			r.log.Debug().Err(err).Uint32("ssrc", header.Ssrc).Msg("dropping malformed RED audio")
+			return decodedParticipantAudio{}, false
+		}
+		payload = frames[len(frames)-1].Data // the current frame is last, after the redundant ones
+	}
 	pcm := receiver.decoder.Decode(payload)
 	return decodedParticipantAudio{
 		ParticipantID: receiver.participantID,

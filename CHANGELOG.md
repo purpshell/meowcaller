@@ -7,6 +7,13 @@ All notable changes to meowcaller, tracked per module. Format loosely follows
 
 ## [Unreleased]
 
+### media/group_receive — `implemented`
+
+- Audio with payload type 121 is unwrapped with `mlow.DepackSplitRed` before it
+  is decoded. Phones send it in calls of three or more; the decoder read the RED
+  header as the frame's TOC byte, so nobody was heard. Only the current frame is
+  used: the redundant ones are not yet used to repair loss.
+
 ### signaling/group — `implemented`
 
 - `BuildActiveGroupAccept` takes a `video` flag, and answering a video group
