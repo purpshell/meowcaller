@@ -7,6 +7,12 @@ All notable changes to meowcaller, tracked per module. Format loosely follows
 
 ## [Unreleased]
 
+### engine/group_control — `implemented`
+
+- A group update without a relay keeps the relay already allocated. When one
+  person answers, the server sends the relay, then a roster without it, then the
+  key: the relay was lost and media did not start until somebody else joined.
+
 ### signaling/group — `implemented`
 
 - `BuildActiveGroupAccept` takes a `video` flag, and answering a video group

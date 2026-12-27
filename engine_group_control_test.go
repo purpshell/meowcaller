@@ -385,3 +385,29 @@ func TestVideoGroupAnswerAcceptsWithVideo(t *testing.T) {
 		t.Fatal("a video group invite was accepted audio-only")
 	}
 }
+
+func TestGroupUpdateWithoutRelayKeepsTheAllocatedOne(t *testing.T) {
+	// One person answers: the relay comes first, then a roster without it, then the key.
+	eng, _, _ := testGroupEngine("GROUP")
+	eng.applyGroupUpdate(groupCallUpdate{
+		CallID: "GROUP", TransactionID: 13,
+		Relay: &groupCallRelay{TransactionID: 13, Key: []byte("key")},
+	})
+	eng.applyGroupUpdate(groupCallUpdate{CallID: "GROUP", TransactionID: 15})
+
+	committed := eng.calls["GROUP"].groupUpdate
+	if committed.TransactionID != 15 {
+		t.Fatalf("transaction = %d, want 15", committed.TransactionID)
+	}
+	if committed.Relay == nil || committed.Relay.TransactionID != 13 {
+		t.Fatalf("relay = %+v, want the one allocated in transaction 13", committed.Relay)
+	}
+
+	eng.applyGroupUpdate(groupCallUpdate{
+		CallID: "GROUP", TransactionID: 16,
+		Relay: &groupCallRelay{TransactionID: 16, Key: []byte("new")},
+	})
+	if got := eng.calls["GROUP"].groupUpdate.Relay.TransactionID; got != 16 {
+		t.Fatalf("relay transaction = %d, want the newer 16", got)
+	}
+}
