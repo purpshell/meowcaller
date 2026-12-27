@@ -208,6 +208,10 @@ func (e *engine) applyGroupUpdate(update groupCallUpdate) bool {
 		e.mu.Unlock()
 		return false
 	}
+	if stored.Relay == nil && m.groupUpdate != nil {
+		// A roster change leaves the relay out when its allocation stays the same.
+		stored.Relay = m.groupUpdate.Relay
+	}
 	m.group = true
 	m.groupUpdate = &stored
 	if !update.CallCreator.IsEmpty() {
@@ -238,7 +242,7 @@ func (e *engine) applyGroupUpdate(update groupCallUpdate) bool {
 		}
 		call.setGroupState(groupCallStateFromUpdate(stored))
 	}
-	if stored.Relay != nil {
+	if update.Relay != nil {
 		e.nudgeGroupRelay(update.CallID)
 	}
 	e.maybeStartMedia(update.CallID)
