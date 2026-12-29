@@ -105,6 +105,15 @@ All notable changes to meowcaller, tracked per module. Format loosely follows
   60 ms frame: 2.06 ms to 1.44 ms on arm64, 3.25 ms to 1.53 ms on amd64.
   Carries over the idea of #19 (@Herrie82), whose float64 twiddles changed
   the output.
+- The encoder FFT hot path reuses cached factorization plans and packed
+  twiddle tables instead of per-node `sync.Map` lookups, factorizations,
+  modulo indexing and `sub` slice allocations. `rfftForwardOrdered` and
+  `rfftBackwardOrdered` use stack scratch for n <= 576. The output stays
+  bit-identical to the uncached FFT (checked for the encoder lengths,
+  including 576, and composite lengths whose smallest factor is at least 5).
+  `MlowEncode` on a Ryzen 5 PRO 5675U (windows/amd64, go1.27.4): 2.405 ms to
+  1.649 ms per frame (-31%), 1615.7 KiB to 1006.7 KiB B/op (-38%), and 3842
+  to 1907 allocs/op (-50%).
 
 ### relay/transport — `implemented`
 
