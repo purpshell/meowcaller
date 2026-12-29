@@ -61,11 +61,31 @@ func TestDecodeSmplPulses(t *testing.T) {
 	}
 }
 
+func TestCdfWindowScratch(t *testing.T) {
+	base := []uint16{10, 20, 30}
+	scratch := [5]uint16{9, 9, 9, 9, 9}
+	got := cdfWindow(base, -1, len(scratch), scratch[:])
+	want := []uint16{0, 10, 20, 30, 0}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("scratch window[%d] = %d, want %d", i, got[i], want[i])
+		}
+	}
+	big := cdfWindow(base, 0, len(scratch)+1, scratch[:])
+	wantBig := []uint16{10, 20, 30, 0, 0, 0}
+	for i := range wantBig {
+		if big[i] != wantBig[i] {
+			t.Fatalf("fallback window[%d] = %d, want %d", i, big[i], wantBig[i])
+		}
+	}
+}
+
 func TestDecodeLowRatePulseSplitUsesTwoSubframes(t *testing.T) {
 	const total = int32(10)
 	const first = int32(4)
 	cc := LoadCcTables()
-	cdf := cdfWindow(cc.SplitCmf(total), 0, int(total+2))
+	var cdfBuf [smplMaxSfLen + 2]uint16
+	cdf := cdfWindow(cc.SplitCmf(total), 0, int(total+2), cdfBuf[:])
 	enc := NewRangeEncoder(32)
 	enc.EncodeCDF(first, cdf)
 	enc.Done()

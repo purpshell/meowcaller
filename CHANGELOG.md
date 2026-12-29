@@ -7,6 +7,14 @@ All notable changes to meowcaller, tracked per module. Format loosely follows
 
 ## [Unreleased]
 
+### mlow/cc_tables — `implemented` (output unchanged)
+
+- `cdfWindow` now fills a caller-provided stack scratch buffer (falling back to
+  a heap slice only for windows above `smplMaxSfLen+2`) and explicitly zeros
+  out-of-range entries, removing the per-window `make([]uint16, n)` allocation
+  from both encoder and decoder pulse coding. `MlowEncode` on windows/amd64:
+  `1654524 -> 1632130 B/op` and `3842 -> 3638 allocs/op`.
+
 ### api/waiting-room-controls — `partial`
 
 - Host waiting-room controls now wait up to five seconds for the matching

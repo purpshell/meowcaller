@@ -125,7 +125,8 @@ func DecodeSmplPulses(dec *RangeDecoder, _ *SmplMem, p2, p3, p4, p6, s1 int32) S
 			// window the c-pulses run-length CDF by (max_samples - pos), reading pos+1 entries.
 			bucket := cc.Runlen(oct)
 			start := int(bucket.MaxSamples() - pos)
-			m := dec.DecodeCDF(cdfWindow(bucket.Cmf(c), start, int(pos+1)))
+			var cdfBuf [smplMaxSfLen + 2]uint16
+			m := dec.DecodeCDF(cdfWindow(bucket.Cmf(c), start, int(pos+1), cdfBuf[:]))
 			res.MagRuns = append(res.MagRuns, m)
 			if m > 0 || k == 0 {
 				pulseIdx++
@@ -205,7 +206,8 @@ func decodePulseSubframeCounts(dec *RangeDecoder, cc *CcTables, total, subfrLen1
 	hiBound := total - lo
 	if sum < hiBound {
 		// window the split CDF at (sum - lo); n entries from the table base.
-		sum += dec.DecodeCDF(cdfWindow(cc.SplitCmf(total), int(sum-lo), int((hiBound-sum)+2)))
+		var cdfBuf [smplMaxSfLen + 2]uint16
+		sum += dec.DecodeCDF(cdfWindow(cc.SplitCmf(total), int(sum-lo), int((hiBound-sum)+2), cdfBuf[:]))
 	}
 	if sum > 0 {
 		s0 := smplSplit3537(dec, cc, sum, subfrLen16)
@@ -246,5 +248,6 @@ func smplSplit3537(dec *RangeDecoder, cc *CcTables, count, granularity int32) in
 		return minSplit
 	}
 	n := int((lo - minSplit) + 2)
-	return dec.DecodeCDF(cdfWindow(cc.SplitCmf(count), int(minSplit), n)) + minSplit
+	var cdfBuf [smplMaxSfLen + 2]uint16
+	return dec.DecodeCDF(cdfWindow(cc.SplitCmf(count), int(minSplit), n, cdfBuf[:])) + minSplit
 }
