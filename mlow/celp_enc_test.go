@@ -13,6 +13,20 @@ func celpSineVec(n int, f, a float32) []float32 {
 	return v
 }
 
+func TestCelpGetMaxiK(t *testing.T) {
+	for _, n := range []int{5, smplMaxSfLen + 3} {
+		x := make([]float32, n)
+		for i := range x {
+			x[i] = float32(i)
+		}
+		var idx [3]int32
+		celpGetMaxiK(x, idx[:], n, len(idx))
+		if idx != [3]int32{int32(n - 1), int32(n - 2), int32(n - 3)} {
+			t.Fatalf("n=%d: idx=%v", n, idx)
+		}
+	}
+}
+
 // TestCelpEncodeUnvoicedRuns: unvoiced subframe (lags[1]<=0) → acb_idx[MAIN]==-1,
 // exc_lpc length == fcb_subfrlen, n_pulses>=0. Mirrors encode_unvoiced_runs.
 func TestCelpEncodeUnvoicedRuns(t *testing.T) {

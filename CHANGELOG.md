@@ -7,6 +7,15 @@ All notable changes to meowcaller, tracked per module. Format loosely follows
 
 ## [Unreleased]
 
+### mlow/celp — `implemented` (output unchanged)
+
+- The encoder FCB search no longer allocates fresh working buffers per subframe:
+  `fcbState` uses fixed arrays, the delayed-decision scratch is a stack value,
+  `celpGetMaxiK` uses a stack `taken` buffer for the normal `xLen <= 160` case,
+  and the greedy search reuses scratch on `CelpEncoder` (matching the later
+  reference `FcbGreedyScratch` layout). Output is bit-identical on amd64 and
+  arm64, locked by a hash test over 50 deterministic encoded frames.
+
 ### engine/ended-notification — `implemented`
 
 - An offer-shaped "call ended" notification (`is_call_ended="1"` or a

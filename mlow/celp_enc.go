@@ -287,7 +287,11 @@ func celpGetMaxi(x []float32, xLen int) int {
 
 func celpGetMaxiK(x []float32, idx []int32, xLen, k int) {
 	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/ed12f359a086b28e807ba236f0977af1000859fe/wacore/src/voip/mlow/smpl_celp.rs#L445-L462
-	taken := make([]bool, xLen)
+	var takenBuf [smplMaxSfLen]bool
+	taken := takenBuf[:]
+	if xLen > len(takenBuf) {
+		taken = make([]bool, xLen)
+	}
 	for kk := 0; kk < k; kk++ {
 		var best float32 = -math.MaxFloat32
 		bi := 0
@@ -509,28 +513,20 @@ type fcb struct {
 }
 
 type fcbState struct {
-	pulsePositions []int32
-	pulseSigns     []float32
-	num            []float32
-	den            []float32
+	pulsePositions [smplMaxSfLen]int32
+	pulseSigns     [smplMaxSfLen]float32
+	num            [smplMaxSfLen]float32
+	den            [smplMaxSfLen]float32
 }
 
 func newFcbState() fcbState {
 	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/ed12f359a086b28e807ba236f0977af1000859fe/wacore/src/voip/mlow/smpl_celp.rs#L715-L724
-	return fcbState{
-		pulsePositions: make([]int32, smplMaxSfLen),
-		pulseSigns:     make([]float32, smplMaxSfLen),
-		num:            make([]float32, smplMaxSfLen),
-		den:            make([]float32, smplMaxSfLen),
-	}
+	return fcbState{}
 }
 
 func (s *fcbState) cloneFrom(o *fcbState) {
 	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/ed12f359a086b28e807ba236f0977af1000859fe/wacore/src/voip/mlow/smpl_celp.rs#L707-L724
-	copy(s.pulsePositions, o.pulsePositions)
-	copy(s.pulseSigns, o.pulseSigns)
-	copy(s.num, o.num)
-	copy(s.den, o.den)
+	*s = *o
 }
 
 // CelpEncoder is the persistent encode-side CELP state.
@@ -555,6 +551,15 @@ type CelpEncoder struct {
 	impLpcBuf []float32
 	phi       []float32
 	phiFlip   []float32
+	fcbGreedy fcbGreedyScratch
+}
+
+type fcbGreedyScratch struct {
+	dAbs  [smplMaxSfLen]float32
+	dSign [smplMaxSfLen]float32
+	num   [smplMaxSfLen]float32
+	den   [smplMaxSfLen]float32
+	q     [smplMaxSfLen]float32
 }
 
 // NewCelpEncoder builds the encoder (mirrors CelpEncoder::new).
@@ -615,10 +620,11 @@ func (e *CelpEncoder) smplFcbSearch(d []float32, wnrgPerPulse *[smplCelpMaxRates
 	*nPulses = [smplCelpMaxRates]int16{}
 
 	var positions [smplMaxPulsesPerSf]int32
-	dAbs := make([]float32, smplMaxSfLen)
-	dSign := make([]float32, smplMaxSfLen)
-	num := make([]float32, smplMaxSfLen)
-	den := make([]float32, smplMaxSfLen)
+	dAbs := e.fcbGreedy.dAbs[:]
+	dSign := e.fcbGreedy.dSign[:]
+	num := e.fcbGreedy.num[:]
+	den := e.fcbGreedy.den[:]
+	q := e.fcbGreedy.q[:]
 	phi0 := e.phi[0]
 	celpCalcDAbsAndSign(d, fcbSubfrlen, dAbs, dSign)
 
@@ -668,7 +674,6 @@ func (e *CelpEncoder) smplFcbSearch(d []float32, wnrgPerPulse *[smplCelpMaxRates
 		for i := nz0; i < nz1; i++ {
 			den[i] += 2.0 * sgn * dSign[i] * e.phiFlip[int(colOff)+i]
 		}
-		q := make([]float32, smplMaxSfLen)
 		celpQ(num, den, fcbSubfrlen, q)
 		positions[pulseNr] = int32(celpGetMaxi(q, fcbSubfrlen))
 		pp := int(positions[pulseNr])
@@ -709,33 +714,22 @@ func (e *CelpEncoder) smplFcbSearch(d []float32, wnrgPerPulse *[smplCelpMaxRates
 // --- delayed-decision beam FCB search ---------------------------------------
 
 type fcbSearchScratch struct {
-	fcbStates         [2][]fcbState
+	fcbStates         [2][celpMaxNumsurv]fcbState
 	readIdx           int
 	writeIdx          int
-	fcbs              []fcb
+	fcbs              [celpMaxNumsurv]fcb
 	fcbsSize          int
-	fcbCandidates     []fcb
+	fcbCandidates     [celpMaxNumsurv * celpMaxNumsurv]fcb
 	fcbCandidatesSize int
-	uniqueSgntr       []uint64
+	uniqueSgntr       [celpMaxNumsurv * celpMaxNumsurv]uint64
 	uniqueSgntrSize   int
 }
 
-func newFcbSearchScratch() *fcbSearchScratch {
+func newFcbSearchScratch() fcbSearchScratch {
 	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/ed12f359a086b28e807ba236f0977af1000859fe/wacore/src/voip/mlow/smpl_celp.rs#L908-L926
-	mk := func() []fcbState {
-		v := make([]fcbState, celpMaxNumsurv)
-		for i := range v {
-			v[i] = newFcbState()
-		}
-		return v
-	}
-	return &fcbSearchScratch{
-		fcbStates:     [2][]fcbState{mk(), mk()},
-		readIdx:       0,
-		writeIdx:      1,
-		fcbs:          make([]fcb, celpMaxNumsurv),
-		fcbCandidates: make([]fcb, celpMaxNumsurv*celpMaxNumsurv),
-		uniqueSgntr:   make([]uint64, celpMaxNumsurv*celpMaxNumsurv),
+	return fcbSearchScratch{
+		readIdx:  0,
+		writeIdx: 1,
 	}
 }
 
@@ -821,7 +815,8 @@ func (e *CelpEncoder) addPulse(sc *fcbSearchScratch, fcbIdxIn int, dAbs, dSign [
 		for i := 0; i < fcbSubfrlen; i++ {
 			sc.fcbStates[wi][idx].den[i] += dDen
 		}
-		ddDen := make([]float32, smplMaxSfLen)
+		var ddDenBuf [smplMaxSfLen]float32
+		ddDen := ddDenBuf[:]
 		g1 = 1.0
 		for pos := fcbPosNew; pos < int32(fcbSubfrlen); pos += lag {
 			nz0, nz1 := celpNonZeroRange(pos, percRespLen, fcbSubfrlen)
@@ -856,8 +851,9 @@ func (e *CelpEncoder) addPulse(sc *fcbSearchScratch, fcbIdxIn int, dAbs, dSign [
 	sc.fcbStates[wi][idx].pulseSigns[fcbNPulses] = fcbSignNew
 
 	newNPulses := fcbNPulses + 1
-	q := make([]float32, smplMaxSfLen)
-	celpQ(sc.fcbStates[wi][idx].num, sc.fcbStates[wi][idx].den, fcbSubfrlen, q)
+	var qBuf [smplMaxSfLen]float32
+	q := qBuf[:]
+	celpQ(sc.fcbStates[wi][idx].num[:], sc.fcbStates[wi][idx].den[:], fcbSubfrlen, q)
 	var sortIx [celpMaxNumsurv]int32
 	celpGetMaxiK(q, sortIx[:], fcbSubfrlen, numsurv)
 	for i := 0; i < numsurv; i++ {
@@ -876,11 +872,13 @@ func (e *CelpEncoder) smplFcbSearchDeldec(d []float32, pitchSharp float32, lag i
 	pulses *[smplCelpMaxRates][smplMaxPulsesPerSf]int16, nPulses *[smplCelpMaxRates]int16, wnrg, gainFromSearch, fcbWnrg *[smplCelpMaxRates]float32) {
 	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/ed12f359a086b28e807ba236f0977af1000859fe/wacore/src/voip/mlow/smpl_celp.rs#L1247-L1494
 	fcbSubfrlen := e.fcbSubfrlen
-	sc := newFcbSearchScratch()
+	scVal := newFcbSearchScratch()
+	sc := &scVal
 
-	dNew := make([]float32, smplMaxSfLen)
-	dAbs := make([]float32, smplMaxSfLen)
-	dSign := make([]float32, smplMaxSfLen)
+	var dNewBuf, dAbsBuf, dSignBuf [smplMaxSfLen]float32
+	dNew := dNewBuf[:]
+	dAbs := dAbsBuf[:]
+	dSign := dSignBuf[:]
 	phi0 := e.phi[0]
 
 	if pitchSharp != 0.0 && lag > 0 && lag < int32(fcbSubfrlen) {
@@ -938,13 +936,14 @@ func (e *CelpEncoder) smplFcbSearchDeldec(d []float32, pitchSharp float32, lag i
 	}
 
 	sc.swapRw()
-	q := make([]float32, smplMaxSfLen)
+	var qBuf [smplMaxSfLen]float32
+	q := qBuf[:]
 	{
 		ri := sc.readIdx
 		if pitchSharp == 0.0 {
 			copy(q[:fcbSubfrlen], sc.fcbStates[ri][0].num[:fcbSubfrlen])
 		} else {
-			celpQ(sc.fcbStates[ri][0].num, sc.fcbStates[ri][0].den, fcbSubfrlen, q)
+			celpQ(sc.fcbStates[ri][0].num[:], sc.fcbStates[ri][0].den[:], fcbSubfrlen, q)
 		}
 	}
 
