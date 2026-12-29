@@ -64,33 +64,232 @@ type WaitingRoomUser struct {
 	JID   types.JID
 	PN    types.JID
 	State string
+	// AccountKind is the raw account_kind attribute; AccountKindGuest for a
+	// call-link guest.
+	AccountKind string
+	// Name is the user's push name, or the name a guest typed.
+	Name string
 }
+
+// IsGuest reports whether the waiting user has no WhatsApp account.
+func (u WaitingRoomUser) IsGuest() bool { return u.AccountKind == AccountKindGuest }
+
+// CallLinkCreateOptions configures optional attributes on link_create.
+//
+// Source of truth: Cellar whatsapp-1057172481, WASmaxVoipLinkCreateRPC.js:99-115.
+type CallLinkCreateOptions struct {
+	// WaitingRoomEnabled emits waiting_room_enabled="1" when true.
+	WaitingRoomEnabled bool
+	// EventStartTime, when > 0, emits <event start_time="{unixSec}"/>.
+	EventStartTime int64
+}
+
+// CallLinkQueryAction is the optional action attribute on link_query.
+//
+// Source of truth: Cellar whatsapp-1057172481, WASmaxInVoipEnums.js:8-11
+// and WASmaxVoipLinkQueryRPC.js:138-148.
+type CallLinkQueryAction string
+
+const (
+	CallLinkQueryActionPreview CallLinkQueryAction = "preview"
+	CallLinkQueryActionEdit    CallLinkQueryAction = "link_edit"
+)
 
 // BuildCallLinkCreate builds the service request that creates a call link.
 func BuildCallLinkCreate(media CallLinkMedia, requestID string) (waBinary.Node, error) {
-	// Source of truth: https://github.com/tulir/whatsmeow/blob/3775fbadf88fdf44ada62ae5c5db5d7cc6f26259/voip/call_link.go#L32-L41
+	return BuildCallLinkCreateWithOptions(media, requestID, CallLinkCreateOptions{})
+}
+
+// BuildCallLinkCreateWithOptions builds link_create with optional waiting-room
+// and scheduled-event attributes.
+func BuildCallLinkCreateWithOptions(
+	media CallLinkMedia,
+	requestID string,
+	opts CallLinkCreateOptions,
+) (waBinary.Node, error) {
+	// Source of truth: Cellar whatsapp-1057172481, WASmaxVoipLinkCreateRPC.js:99-115.
 	if err := validateCallLinkMedia(media); err != nil {
 		return waBinary.Node{}, err
 	}
-	return buildCallServiceRequest(requestID, waBinary.Node{Tag: "link_create", Attrs: waBinary.Attrs{"media": string(media)}})
+	attrs := waBinary.Attrs{"media": string(media)}
+	if opts.WaitingRoomEnabled {
+		attrs["waiting_room_enabled"] = "1"
+	}
+	var children []waBinary.Node
+	if opts.EventStartTime > 0 {
+		children = append(children, waBinary.Node{
+			Tag:   "event",
+			Attrs: waBinary.Attrs{"start_time": strconv.FormatInt(opts.EventStartTime, 10)},
+		})
+	}
+	return buildCallServiceRequest(requestID, waBinary.Node{Tag: "link_create", Attrs: attrs, Content: children})
 }
 
 // BuildCallLinkQuery builds the service request that previews a call link.
 func BuildCallLinkQuery(token string, media CallLinkMedia, requestID string) (waBinary.Node, error) {
-	// Source of truth: https://github.com/tulir/whatsmeow/blob/3775fbadf88fdf44ada62ae5c5db5d7cc6f26259/voip/call_link.go#L43-L58
+	return BuildCallLinkQueryWithAction(token, media, "", requestID)
+}
+
+// BuildCallLinkQueryWithAction builds link_query with an optional action
+// ("preview" or "link_edit").
+func BuildCallLinkQueryWithAction(
+	token string,
+	media CallLinkMedia,
+	action CallLinkQueryAction,
+	requestID string,
+) (waBinary.Node, error) {
+	// Source of truth: Cellar whatsapp-1057172481, WASmaxVoipLinkQueryRPC.js:138-148.
 	if strings.TrimSpace(token) == "" {
 		return waBinary.Node{}, fmt.Errorf("signaling: call-link token is required")
 	}
 	if err := validateCallLinkMedia(media); err != nil {
 		return waBinary.Node{}, err
 	}
+	attrs := waBinary.Attrs{"token": token, "media": string(media)}
+	switch action {
+	case "":
+	case CallLinkQueryActionPreview, CallLinkQueryActionEdit:
+		attrs["action"] = string(action)
+	default:
+		return waBinary.Node{}, fmt.Errorf("signaling: invalid call-link query action %q", action)
+	}
 	return buildCallServiceRequest(requestID, waBinary.Node{
-		Tag: "link_query", Attrs: waBinary.Attrs{"token": token, "media": string(media)},
+		Tag: "link_query", Attrs: attrs,
 	})
+}
+
+// BuildCallLinkEdit builds the call-link edit RPC:
+// <call to="call" id="..."><link_edit token="{token}" media="audio|video" waiting_room_enabled="0|1"/></call>
+//
+// Source of truth: WhatsApp macOS native wa-voip serialize_link_edit.
+func BuildCallLinkEdit(
+	token string,
+	media CallLinkMedia,
+	waitingRoomEnabled bool,
+	requestID string,
+) (waBinary.Node, error) {
+	if strings.TrimSpace(token) == "" {
+		return waBinary.Node{}, fmt.Errorf("signaling: call-link token is required")
+	}
+	if err := validateCallLinkMedia(media); err != nil {
+		return waBinary.Node{}, err
+	}
+	value := "0"
+	if waitingRoomEnabled {
+		value = "1"
+	}
+	return buildCallServiceRequest(requestID, waBinary.Node{
+		Tag: "link_edit",
+		Attrs: waBinary.Attrs{
+			"token":                token,
+			"media":                string(media),
+			"waiting_room_enabled": value,
+		},
+	})
+}
+
+// ParseCallLinkEditAck parses a link_edit ACK.
+func ParseCallLinkEditAck(node *waBinary.Node) (*CallLink, error) {
+	if err := validateCallLinkAckEnvelope(node, "link_edit"); err != nil {
+		return nil, err
+	}
+	if errCode := node.AttrGetter().OptionalString("error"); errCode != "" {
+		return nil, fmt.Errorf("signaling: link_edit failed with error %s", errCode)
+	}
+	child, ok := node.GetOptionalChildByTag("link_edit")
+	if !ok {
+		return &CallLink{}, nil
+	}
+	attrs := child.AttrGetter()
+	media, err := parseCallLinkMedia(attrs.String("media"))
+	if err != nil {
+		return nil, err
+	}
+	link := &CallLink{Token: attrs.String("token"), Media: media}
+	if err = attrs.Error(); err != nil {
+		return nil, fmt.Errorf("signaling: parse link_edit ACK: %w", err)
+	}
+	if link.Token == "" {
+		return nil, fmt.Errorf("signaling: parse link_edit ACK: missing token")
+	}
+	return link, nil
+}
+
+// BuildCallLinkWaitingRoomToggle builds the link-level waiting-room toggle RPC
+// sent to the "call" domain JID before or outside an active call.
+//
+// Source of truth: Cellar whatsapp-1057172481, WASmaxVoipWaitingRoomToggleCallLinkRPC.js:93-103.
+func BuildCallLinkWaitingRoomToggle(
+	token string,
+	media CallLinkMedia,
+	enabled bool,
+	requestID string,
+) (waBinary.Node, error) {
+	if strings.TrimSpace(token) == "" {
+		return waBinary.Node{}, fmt.Errorf("signaling: call-link token is required")
+	}
+	if err := validateCallLinkMedia(media); err != nil {
+		return waBinary.Node{}, err
+	}
+	value := "0"
+	if enabled {
+		value = "1"
+	}
+	return buildCallServiceRequest(requestID, waBinary.Node{
+		Tag: "waiting_room_toggle",
+		Attrs: waBinary.Attrs{
+			"enabled":    value,
+			"link-token": token,
+			"media":      string(media),
+		},
+	})
+}
+
+// ParseCallLinkWaitingRoomToggleAck parses the ACK/NACK for a link-level
+// waiting_room_toggle request and returns the echoed link token.
+//
+// Source of truth: Cellar whatsapp-1057172481, WASmaxVoipWaitingRoomToggleCallLinkRPC.js:35-92.
+func ParseCallLinkWaitingRoomToggleAck(node *waBinary.Node) (string, error) {
+	if err := validateCallLinkAckEnvelope(node, "waiting_room_toggle"); err != nil {
+		return "", err
+	}
+	if errCode := node.AttrGetter().OptionalString("error"); errCode != "" {
+		return "", fmt.Errorf("signaling: waiting_room_toggle failed with error %s", errCode)
+	}
+	child, ok := node.GetOptionalChildByTag("waiting_room_toggle")
+	if !ok {
+		return "", fmt.Errorf("signaling: parse waiting_room_toggle ACK: missing payload")
+	}
+	token := child.AttrGetter().String("link-token")
+	if token == "" {
+		return "", fmt.Errorf("signaling: parse waiting_room_toggle ACK: missing link-token")
+	}
+	return token, nil
+}
+
+// CallLinkJoinOptions are optional link_join attributes.
+type CallLinkJoinOptions struct {
+	// PushName is the display name other participants see. A call-link guest
+	// has no profile name, so it must send one; a paired account may omit it.
+	//
+	// Unverified in WhatsApp Web JS: link_join is built by the native VoIP
+	// module, which the stored bundles do not index. The attribute name
+	// matches the roster's push_name (WAWebHandleVoipCall.js:52-63).
+	PushName string
 }
 
 // BuildCallLinkJoin builds the media-capability request that joins a link.
 func BuildCallLinkJoin(token string, media CallLinkMedia, requestID string) (waBinary.Node, error) {
+	return BuildCallLinkJoinWithOptions(token, media, requestID, CallLinkJoinOptions{})
+}
+
+// BuildCallLinkJoinWithOptions builds a link_join request with optional attributes.
+func BuildCallLinkJoinWithOptions(
+	token string,
+	media CallLinkMedia,
+	requestID string,
+	opts CallLinkJoinOptions,
+) (waBinary.Node, error) {
 	// Source of truth: https://github.com/tulir/whatsmeow/blob/3775fbadf88fdf44ada62ae5c5db5d7cc6f26259/voip/call_link.go#L60-L94
 	if strings.TrimSpace(token) == "" {
 		return waBinary.Node{}, fmt.Errorf("signaling: call-link token is required")
@@ -108,8 +307,12 @@ func BuildCallLinkJoin(token string, media CallLinkMedia, requestID string) (waB
 		waBinary.Node{Tag: "net", Attrs: waBinary.Attrs{"medium": "2"}},
 		waBinary.Node{Tag: "capability", Attrs: waBinary.Attrs{"ver": "1"}, Content: append([]byte(nil), CapabilityOffer...)},
 	)
+	attrs := waBinary.Attrs{"token": token, "media": string(media)}
+	if name := strings.TrimSpace(opts.PushName); name != "" {
+		attrs["push_name"] = name
+	}
 	return buildCallServiceRequest(requestID, waBinary.Node{
-		Tag: "link_join", Attrs: waBinary.Attrs{"token": token, "media": string(media)}, Content: children,
+		Tag: "link_join", Attrs: attrs, Content: children,
 	})
 }
 
@@ -153,6 +356,44 @@ func BuildWaitingRoomAdmit(callID string, creator, user types.JID, requestID str
 	// Source of truth: https://github.com/tulir/whatsmeow/blob/3775fbadf88fdf44ada62ae5c5db5d7cc6f26259/voip/call_link.go#L157-L171
 	return buildWaitingRoomRequest("waiting_room_admit", callID, creator, requestID, nil,
 		[]waBinary.Node{{Tag: "user", Attrs: waBinary.Attrs{"jid": user}}})
+}
+
+// BuildWaitingRoomAdmitMany admits multiple pending users in a single
+// <waiting_room_admit> stanza with multiple <user jid="..."/> children.
+//
+// Source of truth: WhatsApp macOS native wa-voip serialize_waiting_room_admit.
+func BuildWaitingRoomAdmitMany(callID string, creator types.JID, users []types.JID, requestID string) (waBinary.Node, error) {
+	if callID == "" || creator.IsEmpty() || requestID == "" || len(users) == 0 {
+		return waBinary.Node{}, fmt.Errorf("signaling: build waiting_room_admit: incomplete identity or empty users")
+	}
+	children := make([]waBinary.Node, 0, len(users))
+	seen := make(map[types.JID]struct{}, len(users))
+	for _, user := range users {
+		user = user.ToNonAD()
+		if user.IsEmpty() {
+			continue
+		}
+		if _, dup := seen[user]; dup {
+			continue
+		}
+		seen[user] = struct{}{}
+		children = append(children, waBinary.Node{Tag: "user", Attrs: waBinary.Attrs{"jid": user}})
+	}
+	if len(children) == 0 {
+		return waBinary.Node{}, fmt.Errorf("signaling: build waiting_room_admit: no valid user JIDs")
+	}
+	return buildWaitingRoomRequest("waiting_room_admit", callID, creator, requestID, nil, children), nil
+}
+
+// BuildWaitingRoomLeave leaves a call-link waiting room before admission:
+// <call to="{callId}@call" id="..."><waiting_room_leave call-id="..." call-creator="..."/></call>
+//
+// Source of truth: WhatsApp macOS native wa-voip serialize_waiting_room_leave.
+func BuildWaitingRoomLeave(callID string, creator types.JID, requestID string) (waBinary.Node, error) {
+	if callID == "" || creator.IsEmpty() || requestID == "" {
+		return waBinary.Node{}, fmt.Errorf("signaling: build waiting_room_leave: incomplete identity")
+	}
+	return buildWaitingRoomRequest("waiting_room_leave", callID, creator, requestID, nil, nil), nil
 }
 
 // BuildWaitingRoomDeny denies one pending user.
@@ -345,7 +586,8 @@ func parseWaitingRoomNode(node *waBinary.Node) (*WaitingRoom, error) {
 		userAttrs := child.AttrGetter()
 		user := WaitingRoomUser{
 			JID: userAttrs.JID("jid"), PN: userAttrs.OptionalJIDOrEmpty("user_pn"),
-			State: userAttrs.String("state"),
+			State:       userAttrs.String("state"),
+			AccountKind: userAttrs.OptionalString("account_kind"), Name: participantName(userAttrs),
 		}
 		if err = userAttrs.Error(); err != nil {
 			return nil, fmt.Errorf("signaling: parse waiting room user: %w", err)

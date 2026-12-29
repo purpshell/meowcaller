@@ -8,11 +8,19 @@ import (
 	"strings"
 
 	"github.com/polymorfa/hypermeow/types"
+	"github.com/purpshell/meowcaller/signaling"
 )
 
-// CallLinkOptions selects an audio or video call link.
+// CallLinkOptions selects an audio or video call link and optional metadata.
 type CallLinkOptions struct {
 	Video bool
+	// DisplayName is the name other participants see when joining. A guest
+	// must set it; a paired account may leave it empty to use its profile name.
+	DisplayName string
+	// ApprovalRequired creates the call link with waiting_room_enabled="1".
+	ApprovalRequired bool
+	// EventStartTime, when > 0, attaches <event start_time="{unixSec}"/> on creation.
+	EventStartTime int64
 }
 
 // CallLink is one reusable public call-link token and URL.
@@ -38,7 +46,10 @@ func (c *Client) CreateCallLink(ctx context.Context, opts CallLinkOptions) (Call
 	if c == nil || c.eng == nil {
 		return CallLink{}, errors.New("meowcaller: call-link signaling is unavailable")
 	}
-	link, err := c.eng.createPublicCallLink(ctx, selectedCallLinkMedia(opts))
+	link, err := c.eng.createPublicCallLink(ctx, selectedCallLinkMedia(opts), signaling.CallLinkCreateOptions{
+		WaitingRoomEnabled: opts.ApprovalRequired,
+		EventStartTime:     opts.EventStartTime,
+	})
 	if err != nil {
 		return CallLink{}, fmt.Errorf("meowcaller: create call link: %w", err)
 	}
@@ -54,6 +65,24 @@ func (c *Client) PreviewCallLink(
 	tokenOrURL string,
 	opts CallLinkOptions,
 ) (CallLinkPreview, error) {
+	return c.previewCallLinkWithAction(ctx, tokenOrURL, opts, "")
+}
+
+// PreviewCallLinkForEdit queries call-link metadata with action="link_edit".
+func (c *Client) PreviewCallLinkForEdit(
+	ctx context.Context,
+	tokenOrURL string,
+	opts CallLinkOptions,
+) (CallLinkPreview, error) {
+	return c.previewCallLinkWithAction(ctx, tokenOrURL, opts, signaling.CallLinkQueryActionEdit)
+}
+
+func (c *Client) previewCallLinkWithAction(
+	ctx context.Context,
+	tokenOrURL string,
+	opts CallLinkOptions,
+	action signaling.CallLinkQueryAction,
+) (CallLinkPreview, error) {
 	// Source of truth: https://github.com/tulir/whatsmeow/blob/3775fbadf88fdf44ada62ae5c5db5d7cc6f26259/call_link.go#L52-L74
 	if c == nil || c.eng == nil {
 		return CallLinkPreview{}, errors.New("meowcaller: call-link signaling is unavailable")
@@ -62,7 +91,7 @@ func (c *Client) PreviewCallLink(
 	if err != nil {
 		return CallLinkPreview{}, err
 	}
-	preview, err := c.eng.previewPublicCallLink(ctx, token, selectedCallLinkMedia(opts))
+	preview, err := c.eng.previewPublicCallLink(ctx, token, selectedCallLinkMedia(opts), action)
 	if err != nil {
 		return CallLinkPreview{}, fmt.Errorf("meowcaller: preview call link: %w", err)
 	}
@@ -77,6 +106,45 @@ func (c *Client) PreviewCallLink(
 		Creator:            preview.Creator,
 		CreatorPhoneNumber: preview.CreatorPN,
 	}, nil
+}
+
+// EditCallLink updates a call link's media type and waiting-room setting
+// (<link_edit token="..." media="..." waiting_room_enabled="0|1"/>).
+func (c *Client) EditCallLink(
+	ctx context.Context,
+	tokenOrURL string,
+	opts CallLinkOptions,
+) (CallLink, error) {
+	if c == nil || c.eng == nil {
+		return CallLink{}, errors.New("meowcaller: call-link signaling is unavailable")
+	}
+	token, err := normalizeCallLinkToken(tokenOrURL)
+	if err != nil {
+		return CallLink{}, err
+	}
+	link, err := c.eng.editPublicCallLink(ctx, token, selectedCallLinkMedia(opts), opts.ApprovalRequired)
+	if err != nil {
+		return CallLink{}, err
+	}
+	return publicCallLink(link.Token, link.Media), nil
+}
+
+// SetCallLinkApprovalRequired toggles waiting-room approval on a call link
+// before or outside an active call.
+func (c *Client) SetCallLinkApprovalRequired(
+	ctx context.Context,
+	tokenOrURL string,
+	opts CallLinkOptions,
+	enabled bool,
+) error {
+	if c == nil || c.eng == nil {
+		return errors.New("meowcaller: call-link signaling is unavailable")
+	}
+	token, err := normalizeCallLinkToken(tokenOrURL)
+	if err != nil {
+		return err
+	}
+	return c.eng.setCallLinkApprovalRequired(ctx, token, selectedCallLinkMedia(opts), enabled)
 }
 
 // JoinCallLink joins an active call-link session or enters its waiting room.
@@ -118,9 +186,14 @@ func selectedCallLinkMedia(opts CallLinkOptions) callLinkMedia {
 
 func publicCallLink(token string, media callLinkMedia) CallLink {
 	// Source of truth: https://github.com/tulir/whatsmeow/blob/3775fbadf88fdf44ada62ae5c5db5d7cc6f26259/types/call.go#L26-L38
+	// Cellar whatsapp-1053942533, WAWebVoipCallLinkUrl.js:3-6 uses voice for audio.
+	path := string(media)
+	if media == callLinkMediaAudio {
+		path = "voice"
+	}
 	return CallLink{
 		Token: token,
-		URL:   fmt.Sprintf("https://call.whatsapp.com/%s/%s", media, token),
+		URL:   fmt.Sprintf("https://call.whatsapp.com/%s/%s", path, token),
 		Video: media == callLinkMediaVideo,
 	}
 }
@@ -143,7 +216,7 @@ func normalizeCallLinkToken(raw string) (string, error) {
 	}
 	parts := strings.Split(strings.Trim(parsed.Path, "/"), "/")
 	if len(parts) != 2 ||
-		(parts[0] != string(callLinkMediaAudio) && parts[0] != string(callLinkMediaVideo)) ||
+		(parts[0] != "voice" && parts[0] != string(callLinkMediaAudio) && parts[0] != string(callLinkMediaVideo)) ||
 		parts[1] == "" {
 		return "", errors.New("meowcaller: invalid WhatsApp call-link URL")
 	}

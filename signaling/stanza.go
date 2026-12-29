@@ -2,6 +2,7 @@ package signaling
 
 import (
 	"bytes"
+	"fmt"
 	"strconv"
 
 	"github.com/rs/zerolog"
@@ -331,6 +332,30 @@ func BuildMuteV2(callID string, to, callCreator types.JID, muteState string, log
 		Msg("building mute_v2 stanza")
 	action := waBinary.Node{Tag: "mute_v2", Attrs: waBinary.Attrs{"call-id": callID, "call-creator": callCreator, "mute-state": muteState}}
 	return callWrap(to, nil, action)
+}
+
+// BuildMutePeerRequest builds <call to="{peerDeviceJid}" id="..."><mute_v2 call-id="..." call-creator="..." request-state="1"/></call>
+// to request that a remote participant mute their microphone.
+//
+// Source of truth: WhatsApp macOS native wa-voip serialize_mute_v2.
+func BuildMutePeerRequest(callID string, to, callCreator types.JID, requestID string, log ...zerolog.Logger) (waBinary.Node, error) {
+	if callID == "" || to.IsEmpty() || callCreator.IsEmpty() || requestID == "" {
+		return waBinary.Node{}, fmt.Errorf("signaling: build mute peer request: incomplete identity")
+	}
+	lg := pickLog(log)
+	lg.Debug().
+		Str("call_id", callID).
+		Str("to", to.String()).
+		Msg("building mute_v2 peer request stanza")
+	action := waBinary.Node{
+		Tag: "mute_v2",
+		Attrs: waBinary.Attrs{
+			"call-id":       callID,
+			"call-creator":  callCreator,
+			"request-state": "1",
+		},
+	}
+	return callWrap(to, &requestID, action), nil
 }
 
 // BuildReject builds <reject call-id call-creator count="0">.

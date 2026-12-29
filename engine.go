@@ -45,6 +45,11 @@ type engine struct {
 	// staleOffers are call-ids whose <offer> the server replayed from the offline
 	// queue too late to ring (see offerQueuedTooLong).
 	staleOffers map[string]struct{}
+	// announcedVoiceChats tracks call-ids that arrived as non-joinable wave
+	// announcements without entering the ringing-call slot, so a later terminate
+	// never emits bogus missed-call state and a subsequent joinable="1" invite
+	// offer under the same call-id is never blocked.
+	announcedVoiceChats map[string]struct{}
 }
 
 // staleOfferQueueTime is how long an offer may have waited in the server's
@@ -119,6 +124,10 @@ type engineCall struct {
 	appDataTx         *appDataSender
 	rekeyPeer         func(string) error
 	group             bool
+	lightweight       bool
+	silenceReason     string
+	groupJID          types.JID
+	phash             string
 	groupUpdate       *groupCallUpdate
 	groupReceivers    *participantReceiveRegistry
 	groupRawEpoch     []byte
@@ -150,7 +159,7 @@ type engineCall struct {
 
 // newEngine creates the engine for a Client.
 func newEngine(c *Client) *engine {
-	e := &engine{c: c, calls: map[string]*engineCall{}}
+	e := &engine{c: c, calls: map[string]*engineCall{}, announcedVoiceChats: map[string]struct{}{}}
 	if c != nil && c.wa != nil {
 		e.sendCallNode = func(ctx context.Context, node waBinary.Node) error {
 			return c.wa.DangerousInternals().SendNode(ctx, node)
@@ -332,6 +341,10 @@ func (e *engine) transitionVideo(callID string, transition int) error {
 		e.mu.Unlock()
 		return errors.New("meowcaller: call is not active")
 	}
+	if m.lightweight {
+		e.mu.Unlock()
+		return errors.New("meowcaller: lightweight voice chat calls are audio-only")
+	}
 	if m.group && transition == signaling.VideoStateUpgradeRequestV2 {
 		// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/694e8185d12493f7f3d5f09082e647da8b0f91ec/src/voip/facade.rs#L4536-L4553
 		// A group call has no upgrade handshake: no participant answers a state=11,
@@ -427,6 +440,10 @@ func (e *engine) setVideoEnabled(callID string, enabled bool) error {
 	if m == nil || m.call == nil || m.call.State() == CallPhaseEnded {
 		e.mu.Unlock()
 		return errors.New("meowcaller: call is not active")
+	}
+	if m.lightweight && enabled {
+		e.mu.Unlock()
+		return errors.New("meowcaller: lightweight voice chat calls are audio-only")
 	}
 	m.localVideo = enabled
 	m.videoGate = false
@@ -598,15 +615,88 @@ func (e *engine) onOffer(ev *events.CallOffer) {
 		e.c.log.Info().Str("call_id", ev.CallID).Msg("ignoring offer replayed from the offline queue; not a live call")
 		return
 	}
+	meta := signaling.ParseOfferMetadata(ev.Data)
+	if meta.IsAnnouncementOffer() {
+		sender := ev.From.ToNonAD()
+		if sender.IsEmpty() {
+			sender = ev.CallCreator.ToNonAD()
+		}
+		groupJID := meta.GroupJID
+		if groupJID.IsEmpty() {
+			groupJID = ev.GroupJID
+		}
+		if existing := e.lookup(ev.CallID); existing != nil && existing.call != nil && existing.call.State() != CallPhaseEnded {
+			if signaling.IsWaveSilenceReason(meta.SilenceReason) {
+				existing.call.dispatchWave(WaveEvent{
+					CallID:   ev.CallID,
+					Sender:   sender,
+					GroupJID: groupJID,
+					Reason:   meta.SilenceReason,
+				})
+			}
+			return
+		}
+		// Offer #1 of WhatsApp's two-offer voice chat flow: lightweight="1" without
+		// joinable="1". Never admit it into the ringing-call slot (which would
+		// block Offer #2 under the same call-id) and never send <preaccept>/<accept>
+		// (WhatsApp rejects direct accept with error="403").
+		var participants []GroupCallParticipant
+		if snap, ok, err := signaling.ParseGroupInviteSnapshot(ev.Data); err == nil && ok && snap != nil {
+			if groupJID.IsEmpty() {
+				groupJID = snap.GroupJID
+			}
+			state := groupCallStateFromUpdate(groupCallUpdateFromSignaling(*snap))
+			participants = state.Participants
+		}
+		e.mu.Lock()
+		if e.announcedVoiceChats == nil {
+			e.announcedVoiceChats = map[string]struct{}{}
+		}
+		if len(e.announcedVoiceChats) >= maxStaleOffers {
+			clear(e.announcedVoiceChats)
+		}
+		e.announcedVoiceChats[ev.CallID] = struct{}{}
+		e.mu.Unlock()
+		e.c.log.Info().
+			Str("call_id", ev.CallID).
+			Str("group_jid", groupJID.String()).
+			Str("silence_reason", meta.SilenceReason).
+			Msg("voice chat announcement offer received; not ringing")
+		if fn := e.c.voiceChatHandler(); fn != nil {
+			creator := ev.CallCreator
+			if creator.IsEmpty() {
+				creator = ev.From
+			}
+			fn(VoiceChatAnnouncement{
+				CallID:        ev.CallID,
+				CallCreator:   creator,
+				From:          ev.From,
+				GroupJID:      groupJID,
+				SilenceReason: meta.SilenceReason,
+				Phash:         meta.Phash,
+				Participants:  participants,
+			})
+		}
+		return
+	}
+	e.mu.Lock()
+	delete(e.announcedVoiceChats, ev.CallID)
+	e.mu.Unlock()
 	groupSnapshot, isGroup, groupErr := signaling.ParseGroupInviteSnapshot(ev.Data)
 	if groupErr != nil {
 		e.c.log.Warn().Err(groupErr).Str("call_id", ev.CallID).Msg("parse inbound group offer failed")
 		return
 	}
 	if gate := e.c.offerGate; gate != nil {
+		groupJID := meta.GroupJID
+		if groupJID.IsEmpty() {
+			groupJID = ev.GroupJID
+		}
 		offer := IncomingOffer{
 			CallID: ev.CallID, From: ev.From, Creator: ev.CallCreator,
-			Group: isGroup, Video: signaling.OfferHasVideo(ev.Data),
+			Group: isGroup, Video: signaling.OfferHasVideo(ev.Data) && !meta.Lightweight,
+			Lightweight: meta.Lightweight, SilenceReason: meta.SilenceReason,
+			GroupJID: groupJID,
 		}
 		if !gate(offer) {
 			e.c.log.Debug().Str("call_id", ev.CallID).Msg("offer refused by the offer gate; not engaging")
@@ -695,12 +785,28 @@ func (e *engine) onOffer(ev *events.CallOffer) {
 
 func (e *engine) onGroupOffer(ev *events.CallOffer, update groupCallUpdate) {
 	// Source of truth: https://github.com/purpshell/meowcaller/blob/33854919e64bdd4b053054ac9764d8fc63027b57/datasheets/voip-group-invite-accept.md#L28-L40
+	meta := signaling.ParseOfferMetadata(ev.Data)
 	peer := ev.CallCreator
 	if peer.IsEmpty() {
 		peer = ev.From
 	}
-	call := &Call{eng: e, id: ev.CallID, peer: peer, phase: CallPhaseRinging}
-	isVideo := signaling.OfferHasVideo(ev.Data)
+	groupJID := update.GroupJID
+	if groupJID.IsEmpty() {
+		groupJID = meta.GroupJID
+	}
+	if groupJID.IsEmpty() {
+		groupJID = ev.GroupJID
+	}
+	lightweight := update.Lightweight || meta.Lightweight || signaling.IsVoiceChatSilenceReason(meta.SilenceReason)
+	silenceReason := update.SilenceReason
+	if silenceReason == "" {
+		silenceReason = meta.SilenceReason
+	}
+	isVideo := signaling.OfferHasVideo(ev.Data) && !lightweight
+	call := &Call{
+		eng: e, id: ev.CallID, peer: peer, phase: CallPhaseRinging,
+		lightweight: lightweight, silenceReason: silenceReason, groupJID: groupJID,
+	}
 	e.mu.Lock()
 	m := e.entry(ev.CallID)
 	m.call = call
@@ -713,27 +819,43 @@ func (e *engine) onGroupOffer(ev *events.CallOffer, update groupCallUpdate) {
 	m.from = types.NewJID(ev.CallID, "call")
 	m.direction = CallDirectionIncoming
 	m.group = true
+	m.lightweight = lightweight
+	m.silenceReason = silenceReason
+	m.groupJID = groupJID
+	m.phash = meta.Phash
 	m.localVideo = isVideo
 	m.remoteVideo = isVideo
 	creator := m.creator
 	e.mu.Unlock()
-	e.applyGroupUpdate(update)
+	if len(update.Participants) > 0 || update.TransactionID != 0 || update.Relay != nil {
+		e.applyGroupUpdate(update)
+	}
 
-	preaccept, err := signaling.BuildActiveGroupPreaccept(
-		ev.CallID,
-		creator,
-		e.nextCallNodeID(),
-		isVideo,
-	)
-	if err != nil {
-		e.c.log.Warn().Err(err).Str("call_id", ev.CallID).Msg("build group preaccept failed")
-		return
+	// Silenced voice-chat offers (vc_init, vc_wave, vc_wave_all, lightweight)
+	// do not ring and are not eagerly preaccepted; the user joins with Answer().
+	if silenceReason == "" {
+		preaccept, err := signaling.BuildActiveGroupPreaccept(
+			ev.CallID,
+			creator,
+			e.nextCallNodeID(),
+			isVideo,
+		)
+		if err != nil {
+			e.c.log.Warn().Err(err).Str("call_id", ev.CallID).Msg("build group preaccept failed")
+			return
+		}
+		if err = e.transmitCallNode(context.Background(), preaccept); err != nil {
+			e.c.log.Warn().Err(err).Str("call_id", ev.CallID).Msg("send group preaccept failed")
+			return
+		}
+		e.c.log.Info().Str("call_id", ev.CallID).Bool("video", isVideo).Msg("active group invite preaccepted")
+	} else {
+		e.c.log.Info().
+			Str("call_id", ev.CallID).
+			Bool("lightweight", lightweight).
+			Str("silence_reason", silenceReason).
+			Msg("silenced voice-chat offer received")
 	}
-	if err = e.transmitCallNode(context.Background(), preaccept); err != nil {
-		e.c.log.Warn().Err(err).Str("call_id", ev.CallID).Msg("send group preaccept failed")
-		return
-	}
-	e.c.log.Info().Str("call_id", ev.CallID).Bool("video", isVideo).Msg("active group invite preaccepted")
 	if fn := e.c.incomingCallHandler(); fn != nil {
 		fn(call)
 	}
@@ -768,7 +890,8 @@ func (e *engine) answer(c *Call) error {
 	}
 	if m.group {
 		// Source of truth: https://github.com/purpshell/meowcaller/blob/676ebee3eca513b5348fab36cae5c560cc791238/datasheets/voip-group-invite-accept.md#L26-L45
-		accept, err := signaling.BuildActiveGroupAccept(c.id, m.creator, e.nextCallNodeID(), m.localVideo || m.remoteVideo)
+		video := (m.localVideo || m.remoteVideo) && !m.lightweight
+		accept, err := signaling.BuildActiveGroupAccept(c.id, m.creator, e.nextCallNodeID(), video)
 		if err != nil {
 			return err
 		}
@@ -1302,34 +1425,35 @@ func (e *engine) onCallRaw(callNode *waBinary.Node) bool {
 	if len(kids) == 0 {
 		return false
 	}
-	if kids[0].Tag == "offer" && offerQueuedTooLong(callNode) {
-		if callID := kids[0].AttrGetter().OptionalString("call-id"); callID != "" {
-			e.markStaleOffer(callID)
+	if kids[0].Tag == "offer" {
+		if offerQueuedTooLong(callNode) {
+			if callID := kids[0].AttrGetter().OptionalString("call-id"); callID != "" {
+				e.markStaleOffer(callID)
+			}
+			return false
+		}
+		// Silenced offers (<silence reason="..."/>) and non-joinable voice-chat
+		// wave announcements receive a normal typed <ack> instead of an offer
+		// <receipt> (Android X/C37349Ga9.java:793-796; Baileys#3281).
+		if signaling.OfferUsesAckInsteadOfReceipt(&kids[0]) || signaling.IsVoiceChatWaveOffer(&kids[0]) {
+			e.sendTypedCallAck(callNode, "offer")
+			e.onOffer(callOfferEventFromNode(callNode, &kids[0]))
+			return true
 		}
 		return false
 	}
 	switch kids[0].Tag {
-	case "group_update", "enc_rekey", "waiting_room_update", "user_action", "screen_share":
+	case "group_update", "enc_rekey", "waiting_room_update", "user_action", "raise_hand", "screen_share":
 		// Source of truth: https://github.com/purpshell/meowcaller/blob/36d54857c74e45ccb08f6444a32d2afa13f20be9/datasheets/group-video-reactions.md#L31-L56
-		ack, ok := signaling.BuildCallControlAck(callNode, kids[0].Tag)
-		if !ok {
-			e.c.log.Warn().
-				Str("action", kids[0].Tag).
-				Msg("call control ack: missing id/from")
-		} else if err := e.transmitCallNode(context.Background(), ack); err != nil {
-			e.c.log.Warn().
-				Err(err).
-				Str("action", kids[0].Tag).
-				Str("id", ack.AttrGetter().String("id")).
-				Msg("send typed call control ack failed")
-		}
+		e.sendTypedCallAck(callNode, kids[0].Tag)
 		e.onUnknownCallEvent(callNode)
 		return true
 	case "mute_v2":
+		e.sendTypedCallAck(callNode, "mute_v2")
 		mv := kids[0].AttrGetter()
 		callID := mv.String("call-id")
 		if callID == "" {
-			return false
+			return true
 		}
 		muteState := mv.String("mute-state")
 		muted := muteState == "1"
@@ -1344,7 +1468,7 @@ func (e *engine) onCallRaw(callNode *waBinary.Node) bool {
 			Str("mute_state", muteState).
 			Bool("muted", muted).
 			Msg("mute_v2 observed")
-		return false
+		return true
 	case "video":
 		// Acknowledge the <video> stanza with type="video" — the mid-call video-upgrade
 		// (state=11) acceptance signal. whatsmeow's generic typeless ack does not satisfy the
@@ -1352,8 +1476,54 @@ func (e *engine) onCallRaw(callNode *waBinary.Node) bool {
 		e.ackVideoStanza(callNode)
 		e.onVideoStanza(&kids[0])
 		return true
+	case "preaccept", "transport", "relaylatency", "offer_notice":
+		// Let whatsmeow decode and dispatch its native typed call events.
+		return false
+	default:
+		// Android X/C35054Fap.java:68-93 auto-acks all non-lifecycle <call> child
+		// tags immediately with <ack class="call" type="{tag}" to="{from}" id="{id}"/>.
+		if signaling.ShouldAutoAckCallTag(kids[0].Tag) {
+			e.sendTypedCallAck(callNode, kids[0].Tag)
+			return true
+		}
 	}
 	return false
+}
+
+func (e *engine) sendTypedCallAck(callNode *waBinary.Node, childTag string) {
+	ack, ok := signaling.BuildCallControlAck(callNode, childTag)
+	if !ok {
+		e.c.log.Warn().
+			Str("action", childTag).
+			Msg("call control ack: missing id/from")
+		return
+	}
+	if err := e.transmitCallNode(context.Background(), ack); err != nil {
+		e.c.log.Warn().
+			Err(err).
+			Str("action", childTag).
+			Str("id", ack.AttrGetter().String("id")).
+			Msg("send typed call control ack failed")
+	}
+}
+
+func callOfferEventFromNode(callNode, offer *waBinary.Node) *events.CallOffer {
+	ag := callNode.AttrGetter()
+	cag := offer.AttrGetter()
+	return &events.CallOffer{
+		BasicCallMeta: types.BasicCallMeta{
+			From:        ag.OptionalJIDOrEmpty("from"),
+			Timestamp:   ag.OptionalUnixTime("t"),
+			CallCreator: cag.OptionalJIDOrEmpty("call-creator"),
+			CallID:      cag.OptionalString("call-id"),
+			GroupJID:    cag.OptionalJIDOrEmpty("group-jid"),
+		},
+		CallRemoteMeta: types.CallRemoteMeta{
+			RemotePlatform: ag.OptionalString("platform"),
+			RemoteVersion:  ag.OptionalString("version"),
+		},
+		Data: offer,
+	}
 }
 
 // ackVideoStanza sends the typed <ack class="call" type="video"> for an inbound <video>
@@ -1469,6 +1639,15 @@ func (e *engine) onVideoStanza(v *waBinary.Node) {
 
 // onTerminate tears down a call's media and fires the Call's OnEnd listener.
 func (e *engine) onTerminate(callID, reason string) {
+	e.mu.Lock()
+	_, wasAnnounced := e.announcedVoiceChats[callID]
+	delete(e.announcedVoiceChats, callID)
+	_, hasCall := e.calls[callID]
+	e.mu.Unlock()
+	if wasAnnounced && !hasCall {
+		e.c.log.Debug().Str("call_id", callID).Str("reason", reason).Msg("announced voice chat ended without ringing")
+		return
+	}
 	e.c.log.Info().Str("call_id", callID).Str("reason", reason).Msg("call terminated")
 	e.finishCall(callID, reason)
 }

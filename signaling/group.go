@@ -59,6 +59,8 @@ type GroupCallUpdate struct {
 	CallID         string
 	CallCreator    types.JID
 	GroupJID       types.JID
+	Lightweight    bool
+	SilenceReason  string
 	TransactionID  uint32
 	Media          string
 	ConnectedLimit uint32
@@ -69,13 +71,39 @@ type GroupCallUpdate struct {
 	Relay          *GroupCallRelay
 }
 
+// AccountKindGuest marks a call-link participant who joined without a
+// WhatsApp account.
+//
+// Source of truth: WhatsApp Web 1053201649, WAWebVoipWaCallEnums.js:426-430
+// (wireStringToAccountKind maps "guest" to AccountKind.Guest).
+const AccountKindGuest = "guest"
+
 // GroupCallParticipant is one user in a group-call roster.
 type GroupCallParticipant struct {
-	JID     types.JID
-	PN      types.JID
-	State   string
-	Type    string
+	JID   types.JID
+	PN    types.JID
+	State string
+	Type  string
+	// AccountKind is the raw account_kind attribute; AccountKindGuest for a
+	// call-link guest, empty for an ordinary WhatsApp account.
+	AccountKind string
+	// Name is the participant's push name, or the name a guest typed.
+	Name    string
 	Devices []GroupCallDevice
+}
+
+// IsGuest reports whether the participant joined without a WhatsApp account.
+func (p GroupCallParticipant) IsGuest() bool { return p.AccountKind == AccountKindGuest }
+
+// participantName reads the display name the way WhatsApp Web does:
+// push_name, falling back to guest_name.
+//
+// Source of truth: WhatsApp Web 1053201649, WAWebHandleVoipCall.js:52-63.
+func participantName(attrs *waBinary.AttrUtility) string {
+	if name := attrs.OptionalString("push_name"); name != "" {
+		return name
+	}
+	return attrs.OptionalString("guest_name")
 }
 
 // GroupCallDevice is one participant device in a group-call roster.
@@ -137,6 +165,10 @@ type InitialGroupOfferParams struct {
 	GroupJID     types.JID
 	Participants []GroupCallParticipant
 	Video        bool
+	// Lightweight marks an audio-only group voice chat (offer attr lightweight="1").
+	Lightweight bool
+	// Phash carries the phashV1 group membership hash on lightweight voice chats.
+	Phash string
 }
 
 // BuildActiveGroupPreaccept builds the eager response to an active-call invite.
@@ -189,24 +221,40 @@ func BuildInitialGroupOffer(params InitialGroupOfferParams) (waBinary.Node, erro
 	if params.CallCreator.IsEmpty() {
 		return waBinary.Node{}, fmt.Errorf("signaling: build initial group offer: call creator is required")
 	}
-	if len(params.Participants) < 3 {
+	if params.Lightweight {
+		if params.Video {
+			return waBinary.Node{}, fmt.Errorf("signaling: build initial group offer: lightweight voice chat calls are audio-only")
+		}
+		if params.GroupJID.IsEmpty() || params.GroupJID.Server != types.GroupServer {
+			return waBinary.Node{}, fmt.Errorf("signaling: build initial group offer: lightweight voice chat requires a group JID")
+		}
+		if len(params.Participants) == 0 || (len(params.Participants) < 2 && params.Phash == "") {
+			return waBinary.Node{}, fmt.Errorf("signaling: build initial group offer: lightweight voice chat requires participants or self with phash")
+		}
+	} else if len(params.Participants) < 3 {
 		return waBinary.Node{}, fmt.Errorf("signaling: build initial group offer: self and at least two remote participants are required")
-	}
-	users, err := buildGroupUsers(params.Participants, params.CallCreator, params.Video)
-	if err != nil {
-		return waBinary.Node{}, err
 	}
 	children := []waBinary.Node{audioOpus("8000"), audioOpus("16000")}
 	if params.Video {
 		children = append(children, groupVideoOfferNode())
 	}
-	children = append(children,
-		waBinary.Node{Tag: "net", Attrs: waBinary.Attrs{"medium": "3"}},
-		waBinary.Node{Tag: "group_info", Content: users},
-	)
+	children = append(children, waBinary.Node{Tag: "net", Attrs: waBinary.Attrs{"medium": "3"}})
+	users, err := buildGroupUsers(params.Participants, params.CallCreator, params.Video)
+	if err != nil {
+		return waBinary.Node{}, err
+	}
+	groupInfo := waBinary.Node{Tag: "group_info", Content: users}
+	if params.Phash != "" {
+		// Source of truth: WhatsApp macOS native wa-voip; phash rides on <group_info phash="1:..."/>.
+		groupInfo.Attrs = waBinary.Attrs{"phash": params.Phash}
+	}
+	children = append(children, groupInfo)
 	offer := offerAction("offer", params.CallID, params.CallCreator, children)
 	if !params.GroupJID.IsEmpty() {
 		offer.Attrs["group-jid"] = params.GroupJID
+	}
+	if params.Lightweight {
+		offer.Attrs["lightweight"] = "1"
 	}
 	return callWrap(types.NewJID(params.CallID, "call"), nil, offer), nil
 }
@@ -219,6 +267,10 @@ type GroupInviteOfferParams struct {
 	TargetDevices []types.JID
 	Participants  []GroupCallParticipant
 	Video         bool
+	// Lightweight sets lightweight="1" for audio-only voice chat waves/invites.
+	Lightweight bool
+	// SilenceReason emits <silence reason="..."/> (e.g. "vc_wave", "vc_wave_all").
+	SilenceReason string
 }
 
 // BuildGroupInviteOffer builds a singular active-call participant offer.
@@ -226,6 +278,9 @@ func BuildGroupInviteOffer(params GroupInviteOfferParams) (waBinary.Node, error)
 	// Source of truth: https://github.com/purpshell/meowcaller/blob/25eda415afb0f926112ca375c5892b95b4bd6f60/datasheets/voip-group-invite-offer.md#L81-L106
 	if params.CallID == "" || params.To.IsEmpty() || params.CallCreator.IsEmpty() {
 		return waBinary.Node{}, fmt.Errorf("signaling: build group invite offer: call identity and target are required")
+	}
+	if params.Lightweight && params.Video {
+		return waBinary.Node{}, fmt.Errorf("signaling: build group invite offer: lightweight voice chat calls are audio-only")
 	}
 	if len(params.TargetDevices) == 0 || len(params.Participants) == 0 {
 		return waBinary.Node{}, fmt.Errorf("signaling: build group invite offer: target devices and roster are required")
@@ -243,7 +298,14 @@ func BuildGroupInviteOffer(params GroupInviteOfferParams) (waBinary.Node, error)
 		destinationTo(params.TargetDevices),
 		waBinary.Node{Tag: "group_info", Content: users},
 	)
-	return callWrap(params.To, nil, offerAction("offer", params.CallID, params.CallCreator, children)), nil
+	if params.SilenceReason != "" {
+		children = append(children, waBinary.Node{Tag: "silence", Attrs: waBinary.Attrs{"reason": params.SilenceReason}})
+	}
+	offer := offerAction("offer", params.CallID, params.CallCreator, children)
+	if params.Lightweight {
+		offer.Attrs["lightweight"] = "1"
+	}
+	return callWrap(params.To, nil, offer), nil
 }
 
 func buildGroupUsers(participants []GroupCallParticipant, creator types.JID, video bool) ([]waBinary.Node, error) {
@@ -287,24 +349,38 @@ func ParseGroupInviteSnapshot(offer *waBinary.Node) (*GroupCallUpdate, bool, err
 	if offer == nil || offer.Tag != "offer" {
 		return nil, false, fmt.Errorf("signaling: parse group invite snapshot: unexpected offer")
 	}
-	groupInfo, ok := offer.GetOptionalChildByTag("group_info")
-	if !ok {
+	meta := ParseOfferMetadata(offer)
+	groupInfo, hasGroupInfo := offer.GetOptionalChildByTag("group_info")
+	isLightweightVC := meta.Lightweight || IsVoiceChatSilenceReason(meta.SilenceReason)
+	if !hasGroupInfo && !isLightweightVC {
 		return nil, false, nil
 	}
 	attrs := offer.AttrGetter()
-	update := &GroupCallUpdate{CallID: attrs.String("call-id"), CallCreator: attrs.JID("call-creator")}
+	update := &GroupCallUpdate{
+		CallID:        attrs.String("call-id"),
+		CallCreator:   attrs.JID("call-creator"),
+		GroupJID:      meta.GroupJID,
+		Lightweight:   meta.Lightweight,
+		SilenceReason: meta.SilenceReason,
+		Joinable:      meta.Joinable,
+	}
 	if err := attrs.Error(); err != nil {
 		return nil, false, fmt.Errorf("signaling: parse group invite identity: %w", err)
 	}
-	groupAttrs := groupInfo.AttrGetter()
-	if callID := groupAttrs.OptionalString("call-id"); callID != "" && callID != update.CallID {
-		return nil, false, fmt.Errorf("signaling: group invite call ID mismatch")
-	}
-	if creator := groupAttrs.OptionalJIDOrEmpty("call-creator"); !creator.IsEmpty() && creator != update.CallCreator {
-		return nil, false, fmt.Errorf("signaling: group invite creator mismatch")
-	}
-	if err := parseGroupInfo(&groupInfo, update); err != nil {
-		return nil, false, err
+	if hasGroupInfo {
+		groupAttrs := groupInfo.AttrGetter()
+		if callID := groupAttrs.OptionalString("call-id"); callID != "" && callID != update.CallID {
+			return nil, false, fmt.Errorf("signaling: group invite call ID mismatch")
+		}
+		if creator := groupAttrs.OptionalJIDOrEmpty("call-creator"); !creator.IsEmpty() && creator != update.CallCreator {
+			return nil, false, fmt.Errorf("signaling: group invite creator mismatch")
+		}
+		if err := parseGroupInfo(&groupInfo, update, !isLightweightVC); err != nil {
+			return nil, false, err
+		}
+		if update.GroupJID.IsEmpty() && !meta.GroupJID.IsEmpty() {
+			update.GroupJID = meta.GroupJID
+		}
 	}
 	update.Joinable = attrs.OptionalString("joinable") == "1"
 	return update, true, nil
@@ -325,7 +401,7 @@ func ParseInitialGroupCallAck(node *waBinary.Node) (*GroupCallUpdate, bool, erro
 	if err := attrs.Error(); err != nil {
 		return nil, true, fmt.Errorf("signaling: parse initial group identity: %w", err)
 	}
-	if err := parseGroupInfo(&groupInfo, update); err != nil {
+	if err := parseGroupInfo(&groupInfo, update, false); err != nil {
 		return nil, true, err
 	}
 	if relay, ok := node.GetOptionalChildByTag("relay"); ok {
@@ -353,7 +429,7 @@ func ParseGroupUpdate(node *waBinary.Node) (*GroupCallUpdate, error) {
 	if !ok {
 		return nil, fmt.Errorf("signaling: parse group update: missing group_info")
 	}
-	if err := parseGroupInfo(&groupInfo, update); err != nil {
+	if err := parseGroupInfo(&groupInfo, update, true); err != nil {
 		return nil, err
 	}
 	if avUpgrade, ok := node.GetOptionalChildByTag("av_upgrade"); ok {
@@ -369,19 +445,35 @@ func ParseGroupUpdate(node *waBinary.Node) (*GroupCallUpdate, error) {
 	return update, nil
 }
 
-func parseGroupInfo(node *waBinary.Node, update *GroupCallUpdate) error {
+func parseGroupInfo(node *waBinary.Node, update *GroupCallUpdate, strict bool) error {
 	// Source of truth: https://github.com/purpshell/meowcaller/blob/68f039c1d44407788d543f2a510afd550c25591c/datasheets/voip-group-update-ingest.md#L20-L78
+	// Partial snapshots (ACKs such as initial offer/lobby ACKs and lightweight wave
+	// announcements) may omit update-plane attributes like transaction-id or
+	// connected-limit (whatsapp-rust wacore/src/stanza/group_call.rs:706-721).
 	attrs := node.AttrGetter()
 	update.GroupJID = attrs.OptionalJIDOrEmpty("group-jid")
-	update.Media = attrs.String("media")
+	if strict {
+		update.Media = attrs.String("media")
+	} else {
+		update.Media = attrs.OptionalString("media")
+	}
 	update.Joinable = attrs.OptionalString("joinable") == "1"
 	update.RekeyRequested = attrs.OptionalString("rekey") == "1"
 	var err error
-	if update.TransactionID, err = requiredUint32Attr(attrs, "transaction-id"); err != nil {
-		return fmt.Errorf("signaling: parse group transaction ID: %w", err)
-	}
-	if update.ConnectedLimit, err = requiredUint32Attr(attrs, "connected-limit"); err != nil {
-		return fmt.Errorf("signaling: parse group connected limit: %w", err)
+	if strict {
+		if update.TransactionID, err = requiredUint32Attr(attrs, "transaction-id"); err != nil {
+			return fmt.Errorf("signaling: parse group transaction ID: %w", err)
+		}
+		if update.ConnectedLimit, err = requiredUint32Attr(attrs, "connected-limit"); err != nil {
+			return fmt.Errorf("signaling: parse group connected limit: %w", err)
+		}
+	} else {
+		if update.TransactionID, _, err = optionalUint32Attr(attrs, "transaction-id"); err != nil {
+			return fmt.Errorf("signaling: parse group transaction ID: %w", err)
+		}
+		if update.ConnectedLimit, _, err = optionalUint32Attr(attrs, "connected-limit"); err != nil {
+			return fmt.Errorf("signaling: parse group connected limit: %w", err)
+		}
 	}
 	if err = attrs.Error(); err != nil {
 		return fmt.Errorf("signaling: parse group_info attributes: %w", err)
@@ -405,6 +497,7 @@ func parseGroupParticipant(node *waBinary.Node) (GroupCallParticipant, error) {
 	participant := GroupCallParticipant{
 		JID: attrs.JID("jid"), PN: attrs.OptionalJIDOrEmpty("user_pn"),
 		State: attrs.String("state"), Type: attrs.OptionalString("type"),
+		AccountKind: attrs.OptionalString("account_kind"), Name: participantName(attrs),
 	}
 	if err := attrs.Error(); err != nil {
 		return participant, fmt.Errorf("signaling: parse group participant: %w", err)

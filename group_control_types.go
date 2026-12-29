@@ -3,8 +3,8 @@ package meowcaller
 import (
 	"bytes"
 
-	"github.com/purpshell/meowcaller/signaling"
 	"github.com/polymorfa/hypermeow/types"
+	"github.com/purpshell/meowcaller/signaling"
 )
 
 // groupCallUpdate is the control-plane-neutral form of one authoritative
@@ -13,6 +13,8 @@ type groupCallUpdate struct {
 	CallID         string
 	CallCreator    types.JID
 	GroupJID       types.JID
+	Lightweight    bool
+	SilenceReason  string
 	TransactionID  uint32
 	Media          string
 	ConnectedLimit uint32
@@ -24,11 +26,13 @@ type groupCallUpdate struct {
 }
 
 type groupCallParticipant struct {
-	JID     types.JID
-	PN      types.JID
-	State   string
-	Type    string
-	Devices []groupCallDevice
+	JID         types.JID
+	PN          types.JID
+	State       string
+	Type        string
+	AccountKind string
+	Name        string
+	Devices     []groupCallDevice
 }
 
 type groupCallDevice struct {
@@ -112,7 +116,8 @@ func groupCallUpdateFromSignaling(update signaling.GroupCallUpdate) groupCallUpd
 	// Source of truth: https://github.com/purpshell/meowcaller/blob/699185f41519da3177c17ea6a10f9d4aa48b6941/datasheets/voip-group-call-state.md#L22-L68
 	out := groupCallUpdate{
 		CallID: update.CallID, CallCreator: update.CallCreator,
-		GroupJID: update.GroupJID, TransactionID: update.TransactionID,
+		GroupJID: update.GroupJID, Lightweight: update.Lightweight,
+		SilenceReason: update.SilenceReason, TransactionID: update.TransactionID,
 		Media: update.Media, ConnectedLimit: update.ConnectedLimit,
 		Joinable: update.Joinable, AVUpgradable: update.AVUpgradable,
 		RekeyRequested: update.RekeyRequested,
@@ -122,6 +127,7 @@ func groupCallUpdateFromSignaling(update signaling.GroupCallUpdate) groupCallUpd
 		out.Participants[i] = groupCallParticipant{
 			JID: participant.JID, PN: participant.PN,
 			State: participant.State, Type: participant.Type,
+			AccountKind: participant.AccountKind, Name: participant.Name,
 			Devices: make([]groupCallDevice, len(participant.Devices)),
 		}
 		for j, device := range participant.Devices {

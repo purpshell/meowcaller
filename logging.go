@@ -67,6 +67,13 @@ type IncomingOffer struct {
 	Group bool
 	// Video reports that the offer advertises video.
 	Video bool
+	// Lightweight reports an audio-only group voice chat (offer lightweight="1").
+	Lightweight bool
+	// SilenceReason carries the <silence reason="..."/> attribute when present
+	// (for example "vc_init", "vc_wave", "vc_wave_all", "lightweight").
+	SilenceReason string
+	// GroupJID is the @g.us chat JID on linked group calls and voice chats.
+	GroupJID types.JID
 }
 
 // WithOfferGate makes the library ask before it engages with an inbound offer.

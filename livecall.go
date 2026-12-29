@@ -5,8 +5,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/purpshell/meowcaller/signaling"
 	"github.com/polymorfa/hypermeow/types"
+	"github.com/purpshell/meowcaller/signaling"
 )
 
 // Call is one live direct or group call. A direct call may become an ad-hoc group
@@ -51,6 +51,18 @@ type Call struct {
 	handRaises                map[types.JID]bool
 	onScreenShare             func(ScreenShareState)
 	screenShares              map[types.JID]ScreenShareState
+	lightweight               bool
+	silenceReason             string
+	groupJID                  types.JID
+	onWave                    func(WaveEvent)
+}
+
+// WaveEvent describes an incoming voice-chat wave/greet offer.
+type WaveEvent struct {
+	CallID   string
+	Sender   types.JID
+	GroupJID types.JID
+	Reason   string
 }
 
 // GroupCallState is a sanitized group-call roster. Transaction zero may contain
@@ -67,7 +79,11 @@ type GroupCallParticipant struct {
 	PN         types.JID
 	State      string
 	HandRaised bool
-	Devices    []GroupCallDevice
+	// Guest is true for a call-link participant without a WhatsApp account.
+	Guest bool
+	// Name is the participant's push name, or the name a guest typed.
+	Name    string
+	Devices []GroupCallDevice
 }
 
 // GroupCallDevice is one participant device selected or considered by WhatsApp.
@@ -104,6 +120,10 @@ type WaitingRoomUser struct {
 	JID   types.JID
 	PN    types.JID
 	State string
+	// Guest is true for someone without a WhatsApp account.
+	Guest bool
+	// Name is the user's push name, or the name a guest typed.
+	Name string
 }
 
 // HandRaiseState is one participant's persistent raised/lowered state.
@@ -174,14 +194,27 @@ func (c *Call) OnGroupState(fn func(GroupCallState)) {
 }
 
 func (c *Call) setGroupState(state GroupCallState) {
+	c.setGroupStateWithPolicy(state, false)
+}
+
+func (c *Call) setGroupStateCompleted(state GroupCallState) {
+	c.setGroupStateWithPolicy(state, true)
+}
+
+func (c *Call) setGroupStateWithPolicy(state GroupCallState, allowSameTransaction bool) {
 	// Source of truth: https://github.com/purpshell/meowcaller/blob/a95ab63017f996313ca7e4cfbbfb96fead1717a7/datasheets/api-group-call-state.md#L58-L72
 	stored := cloneGroupCallState(state)
 	c.mu.Lock()
-	if c.groupState != nil &&
-		c.groupState.TransactionID != 0 &&
-		state.TransactionID <= c.groupState.TransactionID {
-		c.mu.Unlock()
-		return
+	if c.groupState != nil && c.groupState.TransactionID != 0 {
+		if allowSameTransaction {
+			if state.TransactionID < c.groupState.TransactionID {
+				c.mu.Unlock()
+				return
+			}
+		} else if state.TransactionID <= c.groupState.TransactionID {
+			c.mu.Unlock()
+			return
+		}
 	}
 	for i := range stored.Participants {
 		stored.Participants[i].HandRaised = c.handRaises[stored.Participants[i].JID.ToNonAD()]
@@ -225,6 +258,7 @@ func groupCallStateFromUpdate(update groupCallUpdate) GroupCallState {
 		}
 		state.Participants[participantIndex] = GroupCallParticipant{
 			JID: participant.JID, PN: participant.PN, State: participant.State,
+			Guest: participant.AccountKind == signaling.AccountKindGuest, Name: participant.Name,
 			Devices: devices,
 		}
 	}
@@ -331,6 +365,81 @@ func (c *Call) AddParticipants(ctx context.Context, targets ...string) []error {
 	return results
 }
 
+// IsLightweight reports whether this call is an audio-only lightweight voice chat.
+func (c *Call) IsLightweight() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.lightweight
+}
+
+// SilenceReason returns the <silence reason="..."/> wire string received on the
+// offer that opened this call, or "" for ordinary ringing offers.
+func (c *Call) SilenceReason() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.silenceReason
+}
+
+// GroupJID returns the bound @g.us group JID for a linked group call or voice chat.
+func (c *Call) GroupJID() types.JID {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.groupJID
+}
+
+// WaveParticipant sends a silent voice-chat wave/greet offer (<silence reason="vc_wave"/>)
+// to one participant in an active group call or voice chat.
+func (c *Call) WaveParticipant(ctx context.Context, target string) error {
+	return c.eng.waveParticipant(ctx, c.id, target)
+}
+
+// WaveAll sends a group-wide voice-chat wave (<silence reason="vc_wave_all"/>)
+// addressed to {callId}@call (works in 33+ phash voice chats too).
+func (c *Call) WaveAll(ctx context.Context) error {
+	return c.eng.waveAll(ctx, c.id)
+}
+
+// RequestPeerMute requests that a remote participant mute their microphone
+// (<mute_v2 ... request-state="1"/>).
+func (c *Call) RequestPeerMute(ctx context.Context, target string) error {
+	return c.eng.requestPeerMute(ctx, c.id, target)
+}
+
+// RemoveParticipant removes/kicks a participant from an active group call
+// (<remove_user call-id="..." call-creator="..." jid="..."/>).
+func (c *Call) RemoveParticipant(ctx context.Context, target string) error {
+	return c.eng.removeParticipant(ctx, c.id, target)
+}
+
+// CancelInvite cancels an unanswered group-call invite
+// (<cancel_offer call-id="..." call-creator="..."><destination>...</destination></cancel_offer>).
+func (c *Call) CancelInvite(ctx context.Context, target string) error {
+	return c.eng.cancelInvite(ctx, c.id, target)
+}
+
+// LeaveWaitingRoom leaves a call-link waiting room before admission
+// (<waiting_room_leave call-id="..." call-creator="..."/>).
+func (c *Call) LeaveWaitingRoom(ctx context.Context) error {
+	return c.eng.leaveWaitingRoom(ctx, c.id)
+}
+
+// OnWave registers a listener fired when a voice-chat wave/greet offer arrives
+// for this call.
+func (c *Call) OnWave(fn func(WaveEvent)) {
+	c.mu.Lock()
+	c.onWave = fn
+	c.mu.Unlock()
+}
+
+func (c *Call) dispatchWave(ev WaveEvent) {
+	c.mu.Lock()
+	fn := c.onWave
+	c.mu.Unlock()
+	if fn != nil {
+		fn(ev)
+	}
+}
+
 // RingParticipant rings one non-connected participant already present in this call's roster.
 func (c *Call) RingParticipant(ctx context.Context, target string) error {
 	// Source of truth: https://github.com/purpshell/meowcaller/blob/160912971e6bc2a4aa79ac3aafcf08360075e3fc/datasheets/api-group-participant-invite.md#L23-L100
@@ -422,17 +531,23 @@ func (c *Call) OnWaitingRoomState(fn func(WaitingRoomState)) {
 	})
 }
 
-// SetApprovalRequired changes call-link approval requirements for an admin call.
+// SetApprovalRequired changes call-link approval requirements and waits for the
+// matching provider ACK. An unknown outcome must not be replayed automatically.
 func (c *Call) SetApprovalRequired(ctx context.Context, enabled bool) error {
 	return c.eng.setApprovalRequired(ctx, c.id, enabled)
 }
 
-// AdmitParticipant admits one waiting-room user.
+// AdmitParticipant admits one waiting-room user after a matching provider ACK.
 func (c *Call) AdmitParticipant(ctx context.Context, user string) error {
 	return c.eng.controlWaitingParticipant(ctx, c.id, user, true)
 }
 
-// DenyParticipant denies one waiting-room user.
+// AdmitAllParticipants admits every pending user currently in the waiting room.
+func (c *Call) AdmitAllParticipants(ctx context.Context) error {
+	return c.eng.admitAllWaitingParticipants(ctx, c.id)
+}
+
+// DenyParticipant denies one waiting-room user after a matching provider ACK.
 func (c *Call) DenyParticipant(ctx context.Context, user string) error {
 	return c.eng.controlWaitingParticipant(ctx, c.id, user, false)
 }
