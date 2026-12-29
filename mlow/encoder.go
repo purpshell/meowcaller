@@ -403,7 +403,8 @@ func encodeSmplPulses(enc *RangeEncoder, _ *SmplMem, p2, p3, p4, p6, s1 int32, p
 	}
 	hiBound := total - lo
 	if initSum < hiBound {
-		cdf := cdfWindow(cc.SplitCmf(total), int(initSum-lo), int((hiBound-initSum)+2))
+		var cdfBuf [smplMaxSfLen + 2]uint16
+		cdf := cdfWindow(cc.SplitCmf(total), int(initSum-lo), int((hiBound-initSum)+2), cdfBuf[:])
 		enc.EncodeCDF(finalSum-initSum, cdf)
 	}
 	if finalSum > 0 {
@@ -430,7 +431,8 @@ func encodeSmplPulses(enc *RangeEncoder, _ *SmplMem, p2, p3, p4, p6, s1 int32, p
 			start := int(bucket.MaxSamples() - pos)
 			m := pp.MagRuns[magIdx]
 			magIdx++
-			enc.EncodeCDF(m, cdfWindow(bucket.Cmf(c), start, int(pos+1)))
+			var cdfBuf [smplMaxSfLen + 2]uint16
+			enc.EncodeCDF(m, cdfWindow(bucket.Cmf(c), start, int(pos+1), cdfBuf[:]))
 			if m > 0 || k == 0 {
 				pos -= m
 			}
@@ -460,7 +462,8 @@ func encodeSplit3537(enc *RangeEncoder, cc *CcTables, count, granularity int32, 
 	if lo < minSplit || minSplit == lo {
 		return
 	}
-	cdf := cdfWindow(cc.SplitCmf(count), int(minSplit), int((lo-minSplit)+2))
+	var cdfBuf [smplMaxSfLen + 2]uint16
+	cdf := cdfWindow(cc.SplitCmf(count), int(minSplit), int((lo-minSplit)+2), cdfBuf[:])
 	enc.EncodeCDF(s0-minSplit, cdf)
 }
 
