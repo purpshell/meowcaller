@@ -145,9 +145,10 @@ func (e *engine) replayPendingLinkUpdates(ctx context.Context, m *engineCall, ca
 			e.mu.Lock()
 			active := e.calls[call.id] == m && m.call == call && max(e.pendingLinkEnded[call.id], e.pendingLinkClosed) < joinID
 			e.mu.Unlock()
-			if active && ctx.Err() == nil && e.applyGroupUpdateFor(update, call) && update.RekeyRequested {
-				if err := e.distributeRequestedGroupEpochFor(ctx, update, call); err != nil {
-					e.c.log.Warn().Err(err).Str("call_id", update.CallID).Msg("group rekey fanout failed")
+			if active && ctx.Err() == nil {
+				e.applyGroupUpdateFor(update, call)
+				if update.RekeyRequested {
+					e.answerGroupRekey(ctx, update.CallID, update.TransactionID, call)
 				}
 			}
 			e.releasePendingLinkUpdate(&queued[i])

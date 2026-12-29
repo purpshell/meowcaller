@@ -247,6 +247,8 @@ type RelayLatencyParams struct {
 	RelayName    string
 	AddressBytes []byte
 	Devices      []types.JID // omit for inbound callee
+	// CrossRegion reports the latency as xlatency (a cross-region "xpop" relay).
+	CrossRegion bool
 }
 
 // BuildRelayLatency builds <relaylatency> with a <te latency relay_name> and an
@@ -263,13 +265,23 @@ func BuildRelayLatency(p *RelayLatencyParams, log ...zerolog.Logger) waBinary.No
 		Msg("building relaylatency stanza")
 	children := []waBinary.Node{{
 		Tag:     "te",
-		Attrs:   waBinary.Attrs{"latency": EncodeLatency(p.LatencyMs), "relay_name": p.RelayName},
+		Attrs:   waBinary.Attrs{latencyAttr(p.CrossRegion): EncodeLatency(p.LatencyMs), "relay_name": p.RelayName},
 		Content: p.AddressBytes,
 	}}
 	if len(p.Devices) > 0 {
 		children = append(children, destinationTo(p.Devices))
 	}
 	return callWrap(p.To, nil, offerAction("relaylatency", p.CallID, p.CallCreator, children))
+}
+
+// latencyAttr names a relaylatency te's latency attribute: xlatency for a
+// cross-region relay, latency otherwise.
+func latencyAttr(crossRegion bool) string {
+	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/8896d130600a60dfae25a455e559e46c31358f24/wacore/src/types/relay_latency.rs#L4-L10
+	if crossRegion {
+		return "xlatency"
+	}
+	return "latency"
 }
 
 // BuildHeartbeat builds <call to={callID}@call id=…><heartbeat …/></call>.

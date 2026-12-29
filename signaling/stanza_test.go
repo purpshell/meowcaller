@@ -205,3 +205,20 @@ func TestTerminateWithTargets(t *testing.T) {
 		t.Error("destination missing")
 	}
 }
+
+func TestRelayLatencyMarksACrossRegionRelay(t *testing.T) {
+	for _, tc := range []struct {
+		cross     bool
+		want, not string
+	}{{true, "xlatency", "latency"}, {false, "latency", "xlatency"}} {
+		n := BuildRelayLatency(&RelayLatencyParams{CallID: "C", RelayName: "prg1c01", LatencyMs: 14, AddressBytes: []byte{192, 0, 2, 1, 0x0d, 0x96}, CrossRegion: tc.cross})
+		rl := n.GetChildren()[0]
+		te := rl.GetChildren()[0]
+		if te.Attrs[tc.want] != EncodeLatency(14) {
+			t.Fatalf("cross=%v: te attrs %v, want %s=%s", tc.cross, te.Attrs, tc.want, EncodeLatency(14))
+		}
+		if _, has := te.Attrs[tc.not]; has {
+			t.Fatalf("cross=%v: te attrs %v also carry %s", tc.cross, te.Attrs, tc.not)
+		}
+	}
+}
