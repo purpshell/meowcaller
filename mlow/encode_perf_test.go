@@ -72,7 +72,7 @@ func fftRecUncached(x []cpx, stride, n int, sign float32, out []cpx) {
 // lengths MLow uses plus prime and mixed-radix ones, in both directions.
 func TestCachedFFTIsBitIdentical(t *testing.T) {
 	rng := rand.New(rand.NewSource(7))
-	for _, n := range []int{2, 3, 5, 7, 12, 15, 60, 120, 240, 256, 480, 512} {
+	for _, n := range []int{2, 3, 5, 7, 12, 15, 25, 35, 49, 55, 60, 77, 120, 121, 125, 143, 169, 240, 256, 480, 512, 575, 576} {
 		for _, sign := range []float32{-1, 1} {
 			in := make([]cpx, n)
 			for i := range in {

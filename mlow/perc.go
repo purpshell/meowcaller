@@ -184,7 +184,18 @@ func percRc2a(rc []float32, order int, a []float32) {
 // rfftBackwardOrdered: inverse real FFT from the ordered REAL layout, unnormalized.
 func rfftBackwardOrdered(f []float32, time []float32) {
 	n := len(f)
-	spec := make([]cpx, n)
+	var spec, tout, scratch []cpx
+	var specBuf, toutBuf [percwNfft]cpx
+	var scratchBuf [2 * percwNfft]cpx
+	if n <= percwNfft {
+		spec = specBuf[:n]
+		tout = toutBuf[:n]
+		scratch = scratchBuf[:2*n]
+	} else {
+		spec = make([]cpx, n)
+		tout = make([]cpx, n)
+		scratch = make([]cpx, 2*n)
+	}
 	spec[0] = cpx{f[0], 0}
 	spec[n/2] = cpx{f[1], 0}
 	for i := 1; i < n/2; i++ {
@@ -193,8 +204,7 @@ func rfftBackwardOrdered(f []float32, time []float32) {
 		spec[i] = cpx{re, im}
 		spec[n-i] = cpx{re, -im}
 	}
-	tout := make([]cpx, n)
-	cfft(spec, tout, 1.0)
+	fftExec(spec, 1, getFFTPlan(n, 1.0), tout, scratch)
 	for i := 0; i < n; i++ {
 		time[i] = tout[i].re
 	}
