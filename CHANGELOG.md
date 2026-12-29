@@ -7,6 +7,39 @@ All notable changes to meowcaller, tracked per module. Format loosely follows
 
 ## [Unreleased]
 
+### engine/ended-notification — `implemented`
+
+- An offer-shaped "call ended" notification (`is_call_ended="1"` or a
+  `terminate_reason`, e.g. accepted_elsewhere) for a known inbound 1:1 call
+  whose `<accept>` has not gone out now ends it with that reason (default
+  "ended"), so a call answered or declined on another device stops ringing. It
+  runs before the stale-offer filter and the offer gate, which would swallow
+  it; outbound, group and accepted calls keep the old ignore.
+- `sendAccept` sends at most once per call: a second Answer after the accept
+  went out sends nothing, one during the send gets an error (it used to send
+  again, re-entering without bound). An ended notification during the send
+  still ends the call, and `setPhase` never leaves Ended, so Answer cannot move
+  a call that ended meanwhile back to Connecting.
+
+### engine/relay-close — `implemented`
+
+- A call's relay connection closes as soon as the call's media context ends
+  (`closeRelayWhenDone`), not only when `runMedia` returns: a receive blocked
+  on a relay that went quiet after the peer hung up no longer holds the
+  connection open. `relayLink.Close` is idempotent, so the group relay
+  migration's own close and the release never close the channel twice.
+
+### engine/relaylatency — `implemented`
+
+- An inbound 1:1 call answers the caller's relaylatency with one entry for the
+  relay its own media joins (the `getMediaRelayEndpoint` choice, with the
+  offer's `c2r_rtt` or 40 ms), once per call; a failed send is retried on the
+  caller's next round. It used to echo the caller's entries back, reporting the
+  caller's relays as the callee's own: when the caller sat on a relay the callee
+  did not join, the call connected with no audio. Group calls keep the echo.
+- A cross-region entry (`xlatency`) is read as such and echoed as `xlatency`
+  (`RelayLatencyParams.CrossRegion`); it used to go back as a 0 ms `latency`.
+
 ### signaling/group — `implemented`
 
 - `BuildActiveGroupAccept` takes a `video` flag, and answering a video group
