@@ -7,6 +7,24 @@ All notable changes to meowcaller, tracked per module. Format loosely follows
 
 ## [Unreleased]
 
+### mlow/decoder — `KAT-verified` (against the original decoder's PCM)
+
+- Inactive (non-SID) frames are decoded instead of muted: they carry quiet
+  speech and background, and the LSF selector and extra symbols are absent
+  from them (`DecodeSmplLsf` takes `codedActive`). SID and TOC-only frames
+  play as silence (the original plays SID comfort noise at about -72 dB).
+- Frames of 20 to 120 ms decode with their own number of internal
+  frames; the output length follows the TOC instead of a fixed 60 ms.
+- Multiframe envelopes (how the real client sends 120 ms) are split per the
+  reference grammar, with padding and two-byte lengths, replacing
+  `splitContainer`.
+- A frame whose range decode ends short of or well past its body is concealed
+  as silence and the decoder state is rolled back, so it leaves no mark on the
+  next frame.
+- `TestDecodeMatchesReference` compares against PCM from the shipped WhatsApp
+  Web module and the C library (whatsapp-rust testdata, byte-identical):
+  correlation 0.9993 to 0.9999 after, all six cases failing before.
+
 ### api/waiting-room-controls — `partial`
 
 - Host waiting-room controls now wait up to five seconds for the matching

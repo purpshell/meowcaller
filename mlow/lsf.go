@@ -89,14 +89,16 @@ type SmplLsfIndices struct {
 // later frames pick row 1/2 by the previous frame's stage-1; (2) the stage-1 grid,
 // whose CDF is selected by (match, current stage1!=0); (3) 16 stage-2 residuals,
 // each coeff k from its own CDF LsfStage2[stage1][config][grid][k]; (4) the 3-symbol
-// "extra" LSF CDF, which always fires for our 1:1 path.
+// "extra" LSF CDF. Reads 1 and 4 are on the wire only when codedActive.
 func DecodeSmplLsf(
 	dec *RangeDecoder,
 	t *SmplTables,
 	st *SmplLsfState,
 	config int,
 	intf int,
+	codedActive bool,
 ) SmplLsfIndices {
+	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/61e6064/wacore/src/voip/mlow/smpl_decode.rs#L82-L170 (symbols absent from an inactive frame)
 	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/c697c36ffa7875c304ceea9154be30b66cada914/wacore/src/voip/mlow/smpl_decode.rs#L218-L291
 	var idx SmplLsfIndices
 
@@ -110,7 +112,11 @@ func DecodeSmplLsf(
 			sel = 1
 		}
 	}
-	stage1 := dec.DecodeCDF(t.LsfSel[sel])
+	// An inactive frame carries no selector and is unvoiced by definition.
+	var stage1 int32
+	if codedActive {
+		stage1 = dec.DecodeCDF(t.LsfSel[sel])
+	}
 	idx.Stage1 = stage1
 
 	// match := (not the first frame) && stage1 == prev. On a no-match the four
@@ -149,7 +155,9 @@ func DecodeSmplLsf(
 		idx.StageNraw[k] = int32(len(c)) - 2
 	}
 
-	// Read 4 — the 3-symbol "extra" LSF CDF, which always fires for the 1:1 path.
-	idx.Extra = dec.DecodeCDF(t.LsfExtra)
+	// Read 4 — the 3-symbol "extra" LSF CDF, also absent from an inactive frame.
+	if codedActive {
+		idx.Extra = dec.DecodeCDF(t.LsfExtra)
+	}
 	return idx
 }
