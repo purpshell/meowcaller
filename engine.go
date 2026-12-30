@@ -166,6 +166,8 @@ type engineCall struct {
 
 	// ownRelayLatencySent: our relaylatency answer for this inbound 1:1 call went out.
 	ownRelayLatencySent bool
+	// joinedRelay: the relay this inbound 1:1 call's media joined, once it has.
+	joinedRelay *relayEndpoint
 	// acceptInFlight / acceptSent: the callee <accept> of this inbound 1:1 call
 	// is being sent / went out.
 	acceptInFlight bool
@@ -2030,7 +2032,11 @@ func (e *engine) answerWithOwnRelay(ev *events.CallRelayLatency) (handled bool) 
 		e.mu.Unlock()
 		return true
 	}
-	entry, ok := ownRelayLatency(m.relay)
+	rd := m.relay
+	if m.joinedRelay != nil {
+		rd = &relayData{endpoints: []relayEndpoint{*m.joinedRelay}}
+	}
+	entry, ok := ownRelayLatency(rd)
 	if ok {
 		m.ownRelayLatencySent = true
 	}

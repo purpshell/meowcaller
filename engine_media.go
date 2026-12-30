@@ -151,9 +151,8 @@ func (e *engine) terminateAfterMediaLoss(callID string, owner *engineCall) {
 // the channel and the allocate bytes (re-sent by the keepalive).
 //
 // NOT VALIDATED: live-relay only.
-func (e *engine) connectAndAllocate(ctx context.Context, rd *relayData, streamSsrcs [9]uint32, inbound bool) (*relay.RelayMediaChannel, []byte, error) {
+func (e *engine) connectAndAllocate(ctx context.Context, rd *relayData, ep *relayEndpoint, streamSsrcs [9]uint32) (*relay.RelayMediaChannel, []byte, error) {
 	log := e.c.log
-	ep := getMediaRelayEndpoint(rd, inbound)
 	if ep == nil || len(ep.addresses) == 0 {
 		return nil, nil, fmt.Errorf("relay has no usable endpoint")
 	}
@@ -202,6 +201,31 @@ func (e *engine) connectAndAllocate(ctx context.Context, rd *relayData, streamSs
 		"stream_ssrcs": streamSsrcs,
 	})
 	return ch, allocate, nil
+}
+
+// connectMediaRelay opens the call's preferred relay. With fallback (an inbound 1:1
+// call) it then tries the offer's other relays in order and fails only when none
+// opens, returning the endpoint it joined.
+func (e *engine) connectMediaRelay(ctx context.Context, rd *relayData, streamSsrcs [9]uint32, inbound, fallback bool) (*relay.RelayMediaChannel, []byte, *relayEndpoint, error) {
+	preferred := getMediaRelayEndpoint(rd, inbound)
+	ch, allocate, err := e.connectAndAllocate(ctx, rd, preferred, streamSsrcs)
+	if err == nil || !fallback || preferred == nil || len(preferred.addresses) == 0 {
+		return ch, allocate, preferred, err
+	}
+	for i := range rd.endpoints {
+		ep := &rd.endpoints[i]
+		if ep == preferred {
+			continue
+		}
+		if ctx.Err() != nil {
+			break
+		}
+		e.c.log.Warn().Err(err).Str("relay_name", ep.relayName).Msg("relay did not open, trying the next one")
+		if ch, allocate, err = e.connectAndAllocate(ctx, rd, ep, streamSsrcs); err == nil {
+			return ch, allocate, ep, nil
+		}
+	}
+	return nil, nil, preferred, err
 }
 
 // dialRelay opens the relay media DataChannel to addr, giving up after 12 s.
@@ -326,11 +350,21 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 	if err != nil {
 		return err
 	}
-	relayCh, allocate, err := e.connectAndAllocate(ctx, rd, streamSsrcs, inbound)
+	e.mu.Lock()
+	direct := e.calls[callID] != nil && !e.calls[callID].group
+	e.mu.Unlock()
+	relayCh, allocate, endpoint, err := e.connectMediaRelay(ctx, rd, streamSsrcs, inbound, inbound && direct)
 	if err != nil {
 		return err
 	}
-	ch := newRelayLink(relayCh, getMediaRelayEndpoint(rd, inbound))
+	if inbound && direct {
+		e.mu.Lock()
+		if m := e.calls[callID]; m != nil {
+			m.joinedRelay = endpoint
+		}
+		e.mu.Unlock()
+	}
+	ch := newRelayLink(relayCh, endpoint)
 	release := closeRelayWhenDone(ctx, ch)
 	defer release()
 	relayNudge := make(chan struct{}, 1)
@@ -770,7 +804,7 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 			return fmt.Errorf("generate group relay transaction ID: %w", err)
 		}
 		_, err = allocateState.ApplyWithSubscriptions(
-			getMediaRelayEndpoint(rd, inbound),
+			endpoint,
 			update.Relay,
 			streamSsrcs,
 			appDataSelfSsrc,
