@@ -7,6 +7,18 @@ All notable changes to meowcaller, tracked per module. Format loosely follows
 
 ## [Unreleased]
 
+### engine/relay-fallback — `implemented`
+
+- An inbound 1:1 call whose preferred relay (the FNA one) does not open now
+  tries the offer's other relays in order and joins the first that opens; it
+  ends with `media_lost` only when none does. It used to end on the first
+  failure. Outbound and group calls keep their single relay. A relaylatency
+  answer sent after the fallback names the joined relay; one sent before it
+  still names the preferred one. Each relay that does not open can take up to
+  the 12 s dial timeout. Covered by a fake dialer
+  (`TestInboundCallTriesEveryRelayBeforeEnding`); not yet exercised on live
+  relays.
+
 ### api/waiting-room-controls — `partial`
 
 - Host waiting-room controls now wait up to five seconds for the matching
