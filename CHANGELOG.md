@@ -7,6 +7,13 @@ All notable changes to meowcaller, tracked per module. Format loosely follows
 
 ## [Unreleased]
 
+### mlow/cc-tables — `implemented` (output unchanged)
+
+- `LoadCcTables` builds the tables under `sync.OnceValue`. The lazy nil check
+  raced when the encoder and the decoder of the first call loaded them at the
+  same time. `TestLoadCcTablesConcurrent` reports the race under `-race`
+  before the change and passes after.
+
 ### api/waiting-room-controls — `partial`
 
 - Host waiting-room controls now wait up to five seconds for the matching
