@@ -9,7 +9,10 @@ import "github.com/rs/zerolog"
 //
 // Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/ed12f359a086b28e807ba236f0977af1000859fe/wacore/src/voip/mlow/decoder.rs#L1-L218
 
-const opusFrameSamps = 960 // 60 ms @ 16 kHz
+const (
+	opusFrameSamps = 960  // 60 ms @ 16 kHz
+	maxPacketSamps = 1920 // 120 ms, the most one packet may carry
+)
 
 // SmplDecoderState is the cross-frame decoder state: LSF predictor, previous NLSF,
 // the CELP synthesis state, and the harmonic-postfilter state.
@@ -25,11 +28,25 @@ func newSmplDecoderState() *SmplDecoderState {
 	return &SmplDecoderState{Celp: NewCelpDecState(), Harm: NewHarmPostfilterState()}
 }
 
+// snapshot copies what decoding a frame body advances; the postfilter runs only after
+// the body is known to be good.
+func (s *SmplDecoderState) snapshot() SmplDecoderState {
+	celp := *s.Celp
+	celp.acbState = append([]float32(nil), s.Celp.acbState...)
+	celp.hp.xOld = append([]float32(nil), s.Celp.hp.xOld...)
+	return SmplDecoderState{Lstate: s.Lstate, PrevNLSF: append([]float32(nil), s.PrevNLSF...), Celp: &celp}
+}
+
+func (s *SmplDecoderState) restore(b SmplDecoderState) {
+	s.Lstate, s.PrevNLSF, s.Celp = b.Lstate, b.PrevNLSF, b.Celp
+}
+
 // MlowDecoder is a stateful pure-Go MLow decoder.
 type MlowDecoder struct {
 	state              *SmplDecoderState
 	redundancy         int32
 	droppedUnsupported uint32
+	malformed          uint32
 	log                zerolog.Logger
 }
 
@@ -58,22 +75,6 @@ func (d *MlowDecoder) Decode(payload []byte) []float32 {
 		d.log.Trace().Msg("decode: empty payload, emitting silence")
 		return make([]float32, opusFrameSamps)
 	}
-	// SplitRed multi-frame container (0x92 <count>), seen in video calls with DTX on:
-	// WhatsApp packs several sequential 60 ms MLow frames into one RTP payload as
-	// length-delimited sub-frames (main last). Without this, meowcaller decoded the raw
-	// container as a bare frame — range-decoding the count/length header bytes as audio →
-	// near-silence/noise (the video-call symptom). Split it and decode every sub-frame in
-	// order, concatenating, so playout matches the RTP timestamp span. This is a different
-	// layout (extra count byte) from red.go's DepackSplitRed.
-	// Source of truth: https://github.com/JotaDev66/WaCalls/blob/2d6a1f666426049a89ef9541414e771acdcf8a16/internal/voip/media/mlow/decoder.go#L66-L93
-	if subs, ok := splitContainer(payload); ok {
-		d.log.Trace().Int("sub_frames", len(subs)).Int("payload_bytes", len(payload)).Msg("decode: 0x92 SplitRed container")
-		var out []float32
-		for _, sf := range subs {
-			out = append(out, d.decodeFrame(sf)...)
-		}
-		return out
-	}
 	d.log.Trace().Int("payload_bytes", len(payload)).Int32("redundancy", d.redundancy).Msg("decode packet")
 	if d.redundancy > 0 {
 		frames, err := DepackSplitRed(payload, d.log)
@@ -86,44 +87,45 @@ func (d *MlowDecoder) Decode(payload []byte) []float32 {
 			main = frames[len(frames)-1].Data // the main (current) frame is last
 		}
 		d.log.Trace().Int("red_frames", len(frames)).Int("main_bytes", len(main)).Msg("decode: RED depacked")
-		return d.decodeFrame(main)
+		return d.decodeBare(main)
 	}
-	return d.decodeFrame(payload)
+	return d.decodeBare(payload)
 }
 
-// splitContainer parses a 0x92 multi-frame SplitRed container into its sequential
-// sub-frames: 0x92 <count> [ <len> <frame> ]*(count-1) <last frame = rest>. It returns
-// ok=false for anything that is not a well-formed container, so the caller decodes the
-// payload as a bare frame (the marker 0x92 is distinct from the bare-frame TOC bytes).
-//
-// Source of truth: https://github.com/JotaDev66/WaCalls/blob/2d6a1f666426049a89ef9541414e771acdcf8a16/internal/voip/media/mlow/decoder.go#L96-L122
-func splitContainer(p []byte) ([][]byte, bool) {
-	if len(p) < 3 || p[0] != 0x92 {
-		return nil, false
+// decodeBare routes a payload that is either one MLow frame or a multiframe envelope.
+// The envelope goes first: under the TOC grammar its first byte reads as a SID.
+func (d *MlowDecoder) decodeBare(payload []byte) []float32 {
+	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/61e6064/wacore/src/voip/mlow/decoder.rs#L205-L275
+	if !isMultiframe(payload) {
+		return d.decodeFrame(payload)
 	}
-	count := int(p[1])
-	if count < 2 || count > 8 {
-		return nil, false
+	frames, ok := splitMultiframe(payload)
+	declared := 0
+	for _, f := range frames {
+		declared += silenceSamples(ParseSmplTOC(f[0]).FrameMs)
 	}
-	frames := make([][]byte, 0, count)
-	off := 2
-	for i := 0; i < count-1; i++ {
-		if off >= len(p) {
-			return nil, false
-		}
-		flen := int(p[off])
-		off++
-		if off+flen > len(p) {
-			return nil, false
-		}
-		frames = append(frames, p[off:off+flen])
-		off += flen
+	if !ok || declared > maxPacketSamps {
+		d.conceal(payload, "multiframe envelope")
+		return make([]float32, opusFrameSamps)
 	}
-	if off >= len(p) {
-		return nil, false
+	out := make([]float32, 0, declared)
+	for _, f := range frames {
+		out = append(out, d.decodeFrame(f)...)
 	}
-	frames = append(frames, p[off:])
-	return frames, true
+	return out
+}
+
+func (d *MlowDecoder) conceal(frame []byte, what string) {
+	d.malformed++
+	if d.malformed == 1 || d.malformed%100 == 0 {
+		d.log.Warn().Uint32("concealed", d.malformed).Uint8("toc_byte", frame[0]).
+			Int("frame_bytes", len(frame)).Str("what", what).Msg("concealing malformed MLow frame")
+	}
+}
+
+// silenceSamples is what a frame without audio occupies: its own duration at 16 kHz.
+func silenceSamples(frameMs int) int {
+	return min(max(16*frameMs, 1), maxPacketSamps)
 }
 
 func (d *MlowDecoder) decodeFrame(frame []byte) []float32 {
@@ -133,12 +135,7 @@ func (d *MlowDecoder) decodeFrame(frame []byte) []float32 {
 		return make([]float32, opusFrameSamps)
 	}
 	toc := ParseSmplTOC(frame[0], d.log)
-	var outLen int
-	if toc.StdOpus {
-		outLen = 16000 / 1000 * toc.FrameMs
-	} else {
-		outLen = toc.SampleRate / 1000 * toc.FrameMs
-	}
+	outLen := silenceSamples(toc.FrameMs)
 	d.log.Trace().Int("frame_bytes", len(frame)).Uint8("toc_byte", frame[0]).
 		Bool("std_opus", toc.StdOpus).Bool("sid", toc.SID).Bool("active", toc.Active).
 		Bool("voiced", toc.Voiced).Int("frame_ms", toc.FrameMs).Int("sample_rate", toc.SampleRate).
@@ -147,11 +144,18 @@ func (d *MlowDecoder) decodeFrame(frame []byte) []float32 {
 		d.log.Debug().Msg("decode frame: standard-Opus packet, not handled, emitting silence")
 		return make([]float32, outLen)
 	}
-	if toc.SID || !toc.Active {
-		d.log.Trace().Bool("sid", toc.SID).Bool("active", toc.Active).Msg("decode frame: inactive/SID, emitting silence")
+	// SID carries comfort noise the original plays at about -72 dB; here it is silence. An
+	// inactive frame carries sound (quiet speech, background) and the original decodes it;
+	// muting it cuts speech and desyncs the next frame.
+	if toc.SID {
+		d.log.Trace().Msg("decode frame: SID, emitting silence")
 		return make([]float32, outLen)
 	}
-	if toc.SampleRate != 16000 || toc.FrameMs != 60 {
+	// TOC only, no body: DTX silence.
+	if len(frame) == 1 {
+		return make([]float32, outLen)
+	}
+	if toc.SampleRate != 16000 || toc.FrameMs <= 10 {
 		d.droppedUnsupported++
 		if d.droppedUnsupported == 1 || d.droppedUnsupported%100 == 0 {
 			d.log.Warn().
@@ -162,12 +166,13 @@ func (d *MlowDecoder) decodeFrame(frame []byte) []float32 {
 				Int("frame_ms", toc.FrameMs).
 				Msg("dropping unsupported active MLow frame")
 		}
-		return make([]float32, opusFrameSamps)
+		return make([]float32, outLen)
 	}
-	return d.decodeActiveFrame(frame, outLen)
+	return d.decodeCodedFrame(frame, outLen, (toc.FrameMs+10)/20, toc.Active)
 }
 
-func (d *MlowDecoder) decodeActiveFrame(frame []byte, outLen int) []float32 {
+func (d *MlowDecoder) decodeCodedFrame(frame []byte, outLen, frames int, codedActive bool) []float32 {
+	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/61e6064/wacore/src/voip/mlow/decoder.rs#L345-L558
 	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/ed12f359a086b28e807ba236f0977af1000859fe/wacore/src/voip/mlow/decoder.rs#L101-L217
 	config := int(frame[0]>>2) & 1
 	tbl := LoadSmplTables()
@@ -180,14 +185,19 @@ func (d *MlowDecoder) decodeActiveFrame(frame []byte, outLen int) []float32 {
 		numSubframes = 2
 	}
 
-	d.log.Trace().Int("config", config).Bool("low_rate", lowRate).Int("body_bytes", len(frame)-1).Int("internal_frames", 3).Msg("decode active frame")
+	d.log.Trace().Int("config", config).Bool("low_rate", lowRate).Int("body_bytes", len(frame)-1).Int("internal_frames", frames).Msg("decode active frame")
 
-	out := make([]float32, 0, 3*SmplIntfLen)
-	packetLags := make([]float32, 0, 3*8)
+	before := d.state.snapshot()
+	pulseClass := int32(0)
+	if codedActive {
+		pulseClass = 1
+	}
+	out := make([]float32, 0, frames*SmplIntfLen)
+	packetLags := make([]float32, 0, frames*8)
 	var avgNormBr float32
-	for f := 0; f < 3; f++ {
-		lsf := DecodeSmplLsf(dec, tbl, &d.state.Lstate, config, f)
-		pulses := DecodeSmplPulses(dec, mem, SmplIntfLen, numSubframes, 1, int32(config), lsf.Stage1)
+	for f := 0; f < frames; f++ {
+		lsf := DecodeSmplLsf(dec, tbl, &d.state.Lstate, config, f, codedActive)
+		pulses := DecodeSmplPulses(dec, mem, SmplIntfLen, numSubframes, pulseClass, int32(config), lsf.Stage1)
 		voiced := lsf.Stage1 == 1
 		var total int32
 		for _, c := range pulses.Subfr {
@@ -227,14 +237,19 @@ func (d *MlowDecoder) decodeActiveFrame(frame []byte, outLen int) []float32 {
 		d.state.PrevNLSF = nlsf
 		out = append(out, sig[:]...)
 	}
-	if dec.Err != 0 {
-		d.log.Warn().Int32("range_error", dec.Err).Int("config", config).Msg("MLow active-frame range decode failed")
+	// The range decoder reads zeros past the end without flagging an error; comparing where
+	// it stopped with the body length is what exposes a corrupt frame.
+	consumed := (max(int(dec.Tell()), 0) + 7) / 8
+	if body := len(frame) - 1; dec.Err != 0 || consumed < body || consumed > body+4 {
+		d.state.restore(before)
+		d.conceal(frame, "frame body")
+		return make([]float32, outLen)
 	}
 
 	// Per-packet harmonic postfilter (final pitch comb + 48-sample group delay) over the whole packet.
 	plen := len(out)
 	d.log.Trace().Int("samples", plen).Int("packet_lags", len(packetLags)).Msg("decode active frame: applying harmonic postfilter")
-	SmplHarmPostfilter(d.state.Harm, out, plen, packetLags, len(packetLags), avgNormBr/3.0)
+	SmplHarmPostfilter(d.state.Harm, out, plen, packetLags, len(packetLags), avgNormBr/float32(frames))
 
 	pcm := make([]float32, len(out))
 	for i, v := range out {
